@@ -1,3 +1,5 @@
+mod slack_trailer;
+
 use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{
@@ -672,6 +674,15 @@ fn footer_free_text<'a>(message: &'a SlackMessage, footer: &str) -> Option<&'a s
 fn marked_footer(blocks: &RawValue) -> Option<String> {
     let blocks: Vec<Box<RawValue>> = serde_json::from_str(blocks.get()).ok()?;
     let block: serde_json::Value = serde_json::from_str(blocks.last()?.get()).ok()?;
+    if let Some(count) = slack_trailer::group_size(&block) {
+        let start = blocks.len().checked_sub(count)?;
+        let tail = blocks[start..]
+            .iter()
+            .map(|raw| serde_json::from_str(raw.get()))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        return slack_trailer::flattened_tail(&tail);
+    }
     let id = block["block_id"].as_str()?.strip_prefix(FOOTER_MARKER)?;
     let [element] = block["elements"].as_array()?.as_slice() else {
         return None;

@@ -1,3 +1,6 @@
+#[path = "component/slack_trailer.rs"]
+mod slack_trailer;
+
 use dekopon_chat_provider::Chat;
 use dekopon_provider_sdk::provider::{Provider, Response};
 use dekopon_provider_sdk::{CommandRunOutcome, EffectKind, provider};
@@ -214,4 +217,64 @@ fn native_chat_output_keeps_a_foreign_authors_marked_footer() {
         result["messages"][0]["text"],
         format!("Synthetic answer. {FOOTER}")
     );
+}
+
+#[test]
+fn native_slack_history_preserves_answers_and_attachments_across_trailer_versions() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/slack-trailers.json")).unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    let messages = cases
+        .iter()
+        .map(|case| &case["message"])
+        .collect::<Vec<_>>();
+    let native = Native::<Chat>::new().http(HttpScript::new(
+        "slack.com",
+        "GET",
+        response(json!({"ok": true, "user_id": fixture["bot"], "messages": messages})),
+    ));
+    let read = native.call(
+        "chat.slack.history.read",
+        &json!({"count": cases.len()}).to_string(),
+    );
+    assert_eq!(read.status, 0, "{}", read.stderr);
+    let requests = native.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]
+            .uri
+            .starts_with("https://slack.com/api/conversations.replies?")
+    );
+    assert_eq!(requests[1].uri, "https://slack.com/api/auth.test");
+    assert!(requests.iter().all(|request| {
+        request
+            .headers
+            .iter()
+            .all(|header| !header.name.eq_ignore_ascii_case("authorization"))
+    }));
+    let result: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_slack_trailer_projection(&result, cases);
+}
+
+fn assert_slack_trailer_projection(result: &Value, cases: &[Value]) {
+    let projections = result["messages"].as_array().unwrap();
+    assert_eq!(projections.len(), cases.len());
+    for case in cases {
+        let message = &case["message"];
+        let projection = projections
+            .iter()
+            .find(|reply| reply["id"] == message["ts"])
+            .unwrap();
+        assert_eq!(projection["text"], case["answer"], "{}", case["case"]);
+        assert_eq!(projection["author"], message["user"], "{}", case["case"]);
+        let assets = projection["assets"].as_array().unwrap();
+        if let Some(files) = message["files"].as_array() {
+            assert_eq!(assets.len(), files.len(), "{}", case["case"]);
+            assert_eq!(assets[0]["id"], files[0]["id"]);
+            assert_eq!(assets[0]["name"], files[0]["name"]);
+            assert_eq!(assets[0]["available"], false);
+        } else {
+            assert!(assets.is_empty(), "{}", case["case"]);
+        }
+    }
 }

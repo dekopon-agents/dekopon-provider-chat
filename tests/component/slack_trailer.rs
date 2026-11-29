@@ -1,0 +1,118 @@
+use std::collections::VecDeque;
+
+use serde_json::{Value, json};
+use wasmtime::{
+    Engine, Result, Store, StoreContextMut,
+    component::{Component, Linker, Resource, ResourceType, Val},
+};
+
+use super::{assert_slack_trailer_projection, component};
+
+struct Writer;
+
+struct SlackScript {
+    replies: VecDeque<(String, Vec<u8>)>,
+    stdout: Vec<u8>,
+}
+
+#[test]
+fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/slack-trailers.json")).unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    let messages = cases
+        .iter()
+        .map(|case| &case["message"])
+        .collect::<Vec<_>>();
+    let page = json!({"ok": true, "messages": messages});
+    let identity = json!({"ok": true, "user_id": fixture["bot"]});
+    let script = SlackScript {
+        replies: [
+            (
+                format!(
+                    "https://slack.com/api/conversations.replies?limit={}",
+                    cases.len() * 4
+                ),
+                serde_json::to_vec(&page).unwrap(),
+            ),
+            (
+                "https://slack.com/api/auth.test".into(),
+                serde_json::to_vec(&identity).unwrap(),
+            ),
+        ]
+        .into(),
+        stdout: Vec::new(),
+    };
+    let engine = Engine::default();
+    let artifact = Component::from_file(&engine, component())?;
+    let mut linker = Linker::<SlackScript>::new(&engine);
+    let mut http = linker.instance("dekopon:http/client@1.1.0")?;
+    http.func_new("send", |mut store, _, args, result| {
+        let [Val::Record(request)] = args else {
+            panic!("expected a single HTTP request");
+        };
+        let fields = request
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let (uri, body) = store
+            .data_mut()
+            .replies
+            .pop_front()
+            .expect("unexpected HTTP call");
+        assert!(matches!(fields["method"], Val::String(method) if method == "GET"));
+        assert!(matches!(fields["uri"], Val::String(target) if target == &uri));
+        assert!(matches!(fields["headers"], Val::List(headers) if headers.is_empty()));
+        assert!(matches!(fields["body"], Val::List(body) if body.is_empty()));
+        let response = Val::Record(vec![
+            ("status".into(), Val::U16(200)),
+            ("headers".into(), Val::List(Vec::new())),
+            (
+                "body".into(),
+                Val::List(body.into_iter().map(Val::U8).collect()),
+            ),
+        ]);
+        result[0] = Val::Result(Ok(Some(Box::new(response))));
+        Ok(())
+    })?;
+    let mut streams = linker.instance("dekopon:stdio/streams@0.1.0")?;
+    streams.resource("writer", ResourceType::host::<Writer>(), |_, _| Ok(()))?;
+    streams.func_wrap("stdout", |_, (): ()| Ok((Resource::<Writer>::new_own(1),)))?;
+    streams.func_wrap(
+        "[method]writer.write",
+        |mut store: StoreContextMut<'_, SlackScript>, (_, bytes): (Resource<Writer>, Vec<u8>)| {
+            let stdout = &mut store.data_mut().stdout;
+            if stdout.len() + bytes.len() > 64 * 1024 {
+                return Ok((Err(WriteError::Closed),));
+            }
+            stdout.extend(bytes);
+            Ok((Ok(()),))
+        },
+    )?;
+    linker.define_unknown_imports_as_traps(&artifact)?;
+
+    let mut store = Store::new(&engine, script);
+    let instance = linker.instantiate(&mut store, &artifact)?;
+    let invoke = instance
+        .get_typed_func::<(&str, &str), (std::result::Result<(), u8>,)>(&mut store, "invoke")?;
+    let (exit,) = invoke.call(
+        &mut store,
+        (
+            "chat.slack.history.read",
+            &json!({"count": cases.len()}).to_string(),
+        ),
+    )?;
+    assert_eq!(exit, Ok(()));
+    assert!(store.data().replies.is_empty());
+    let result = serde_json::from_slice(&store.data().stdout).unwrap();
+    assert_slack_trailer_projection(&result, cases);
+    Ok(())
+}
+
+#[derive(Clone, Copy, wasmtime::component::ComponentType, wasmtime::component::Lower)]
+#[component(enum)]
+#[repr(u8)]
+enum WriteError {
+    #[component(name = "closed")]
+    Closed,
+}
