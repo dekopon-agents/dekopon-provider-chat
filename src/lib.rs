@@ -29,12 +29,22 @@ pub struct Args {
 enum Platform {
     Slack {
         #[command(subcommand)]
-        action: Action,
+        action: SlackAction,
     },
     Discord {
         #[command(subcommand)]
         action: Action,
     },
+}
+
+#[derive(Subcommand)]
+enum SlackAction {
+    Get {
+        #[command(subcommand)]
+        selection: Selection,
+    },
+    /// Import a file attached to a message in the current Slack thread.
+    Import { message_ts: String, file_id: String },
 }
 
 #[derive(Subcommand)]
@@ -57,16 +67,32 @@ impl Provider for Chat {
     const COMMAND_WORDS: &'static [&'static str] = &["chat"];
     const DESCRIPTION: &'static str = "Read text from an attested chat conversation";
     type Args = Args;
-    type Capabilities = (SlackHistory, DiscordHistory);
+    type Capabilities = (SlackHistory, DiscordHistory, SlackAssetImport);
 
-    fn propose(args: Args, _stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
+    fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         let (count, discord) = match args.platform {
             Platform::Slack {
                 action:
-                    Action::Get {
+                    SlackAction::Get {
                         selection: Selection::Last { count },
                     },
             } => (count, false),
+            Platform::Slack {
+                action:
+                    SlackAction::Import {
+                        message_ts,
+                        file_id,
+                    },
+            } => {
+                let input = SlackAssetInput {
+                    message_ts,
+                    file_id,
+                };
+                if stdin_piped || !input.valid() {
+                    return Err(Usage::new("provide a Slack message timestamp and file ID"));
+                }
+                return Ok(Proposal::to::<SlackAssetImport>(input));
+            }
             Platform::Discord {
                 action:
                     Action::Get {
@@ -83,6 +109,83 @@ impl Provider for Chat {
             Ok(Proposal::to::<SlackHistory>(HistoryInput { count }))
         }
     }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlackAssetInput {
+    #[schemars(length(max = 24))]
+    message_ts: String,
+    #[schemars(length(min = 2, max = 32), regex(pattern = "^F[A-Z0-9]+$"))]
+    file_id: String,
+}
+
+impl SlackAssetInput {
+    fn valid(&self) -> bool {
+        self.message_ts.len() <= 24
+            && timestamp(&self.message_ts).is_some()
+            && (2..=32).contains(&self.file_id.len())
+            && self.file_id.starts_with('F')
+            && self
+                .file_id
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    }
+}
+
+pub struct SlackAssetImport;
+
+impl Capability for SlackAssetImport {
+    type Provider = Chat;
+    const NAME: &'static str = "slack.asset.import";
+    const DESCRIPTION: &'static str =
+        "Import one attachment from a message in the current Slack thread";
+    const EFFECT: EffectKind = EffectKind::LocalWrite;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = SlackAssetInput;
+    type Needs = ();
+    type Error = HistoryError;
+
+    fn run(input: Self::Input, (): (), _out: &mut Stdout) -> Result<(), Self::Error> {
+        if input.valid() {
+            Ok(())
+        } else {
+            Err(HistoryError::InvalidResponse)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn slack_attachment_import_proposes_only_message_and_file_ids() {
+    use dekopon_provider_sdk::{CommandRunOutcome, provider};
+
+    let argv = ["slack", "import", "1795917007.311959", "F0199"].map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability,
+        input,
+        secret_use,
+    } = provider::command::<Chat>(&argv, false)
+    else {
+        panic!("valid attachment request");
+    };
+    assert_eq!(capability.as_str(), "chat.slack.asset.import");
+    assert_eq!(
+        input,
+        serde_json::json!({"message_ts":"1795917007.311959","file_id":"F0199"})
+    );
+    assert!(secret_use.is_none());
+    let argv = [
+        "slack",
+        "import",
+        "1795917007.311959",
+        "https://files.slack.com/",
+    ]
+    .map(str::to_owned);
+    assert!(matches!(
+        provider::command::<Chat>(&argv, false),
+        CommandRunOutcome::Failed { .. }
+    ));
 }
 
 #[allow(unsafe_code)]
