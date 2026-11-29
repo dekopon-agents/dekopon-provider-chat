@@ -1,6 +1,6 @@
 # Guidance for coding agents
 
-The Chat provider for Dekopon is one Wasm component with platform-specific, read-only history capabilities. [README.md](README.md) describes its interface.
+The Chat provider exposes scoped history and Slack attachment import proposals. [README.md](README.md) describes its interface.
 
 ## Contract
 
@@ -11,9 +11,9 @@ The Chat provider for Dekopon is one Wasm component with platform-specific, read
 ## Chat boundaries
 
 - Only broker-attested conversation slots select a channel/thread. No model-facing channel, thread, workspace or URL input; no generic HTTP passthrough or history fallback.
-- Slack reads only `conversations.replies` at the claimed thread, plus at most one query-free `auth.test` per invocation, sent after paging only when a fetched page holds a message whose final block is a Dekopon footer marker, to learn the bot's own user ID; Discord reads only the attested API channel. Each capability has its own credential binding and GET request template. No write capability or provider asset fetch.
+- Slack history reads `conversations.replies` at the claimed thread and conditionally calls `auth.test` to identify bot footers. Discord reads the attested API channel. Each history capability has its own credential binding and GET request template. The component performs no external writes or file downloads.
 - The guest never sets `authorization`. The broker injects destination-bound credentials after request validation. Do not expose tokens, private response headers, URLs or platform error bodies in outputs.
-- A history attachment is metadata only (`available:false`); it cannot be fetched by this provider. Bound messages, pages and output text; decoded response bytes are bounded by the broker's `maxResponseBytes` grant, not by a separate guest cap. A failed page is not an empty success.
+- History attachment entries are metadata only (`available:false`). A separate local import grant permits the Slack gateway to resolve an exact message and file ID in the current thread. The component validates the proposal and uses no HTTP for import. Bound messages, pages and output text. The broker bounds decoded response bytes. Report failed history pages as errors.
 
 ## Build and verify
 

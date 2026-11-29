@@ -19,10 +19,10 @@ fn response(body: Value) -> Response {
 }
 
 #[test]
-fn read_manifest_has_no_write_or_asset_capability() {
+fn history_is_read_only_and_slack_import_is_local() {
     let manifest = provider::manifest::<Chat>().expect("manifest");
     assert_eq!(<Chat as Provider>::COMMAND_WORDS, &["chat"]);
-    assert_eq!(manifest.capabilities.len(), 2);
+    assert_eq!(manifest.capabilities.len(), 3);
     assert_eq!(
         manifest.capabilities[0].id.as_str(),
         "chat.slack.history.read"
@@ -33,6 +33,11 @@ fn read_manifest_has_no_write_or_asset_capability() {
         "chat.discord.history.read"
     );
     assert_eq!(manifest.capabilities[1].effect, EffectKind::ReadOnly);
+    assert_eq!(
+        manifest.capabilities[2].id.as_str(),
+        "chat.slack.asset.import"
+    );
+    assert_eq!(manifest.capabilities[2].effect, EffectKind::LocalWrite);
     for words in [
         ["send", "hello", "now", ""],
         ["slack", "get", "last", "0"],
