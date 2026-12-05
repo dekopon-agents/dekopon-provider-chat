@@ -1,17 +1,17 @@
 apiVersion: dekopon.dev/brokerd/v1alpha1
 socketPath: SOCKET_PATH
-credentialsPath: broker-credentials.yaml
+secretMapPath: secret-map.yaml
 policiesPath: policies.cedar
 strict: true
 providers:
   - chat-provider.wasm
 agents:
   fixture-agent:
-    credentials:
-      slack-history: slack-history-agent
-      discord-history: discord-history-agent
+    secrets:
+      drn:secret:chat/slack-history: drn:secret:chat/slack-history-agent
+      drn:secret:chat/discord-history: drn:secret:chat/discord-history-agent
 principals:
-  test-user: { subjects: [slack.tfixture.ufixture, discord.123456789012345678] }
+  test-user: { subjects: [drn:slack:user:tfixture:ufixture, drn:discord:user::123456789012345678] }
 identities:
   - uid: TEST_UID
     principal: test-gateway
@@ -19,12 +19,12 @@ identities:
       type: service
       principal: test-gateway
     attestor:
-      namespaces: [slack.tfixture, discord.123456789012345678]
+      namespaces: ["drn:slack:user:tfixture:*", "drn:discord:user::123456789012345678"]
 capabilities:
   chat:
     capabilities:
       chat.slack.history.read:
-        credential: slack-history
+        defaultSecretUse: { drn: "drn:secret:chat/slack-history", sink: httpBearer }
         constraints:
           timeoutMs: 10000
           http:
@@ -42,7 +42,7 @@ capabilities:
               - method: GET
                 path: /api/auth.test
       chat.discord.history.read:
-        credential: discord-history
+        defaultSecretUse: { drn: "drn:secret:chat/discord-history", sink: httpBot }
         constraints:
           timeoutMs: 10000
           http:

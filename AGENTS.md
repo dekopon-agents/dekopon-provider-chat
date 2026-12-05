@@ -35,6 +35,6 @@ python3 tests/verify_broker.py
 ## Change rules
 
 - No comments or doc comments by default except when core's comments rule warrants them. Clap `///` is CLI help text.
-- The seven `=0.47.0` Dekopon pins (SDK, testkit, broker, core, policy, HTTP host and capability) and `tests/verify_broker.py`'s brokerd 0.47.0 version check move together. Regenerate Cargo.lock with Cargo.
+- The seven `=0.106.0` Dekopon pins (SDK, testkit, broker, core, policy, HTTP host and capability) and `tests/verify_broker.py`'s brokerd 0.106.0 version check move together. Regenerate Cargo.lock with Cargo. The raw Wasmtime component test pin follows the broker host’s locked Wasmtime version.
 - Leave CHANGELOG.md for release prep. User-visible PR commits carry one physical `Changelog:` trailer per entry.
 - No live tests, credential changes, grants, publication or rollout in a source PR.
