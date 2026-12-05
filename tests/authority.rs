@@ -1,10 +1,26 @@
 use dekopon_broker::{AttestorGrant, IdentityDirectory};
-use dekopon_core::{CapabilityId, ExternalSubject, PrincipalId, ProviderId, RiskLevel};
+use dekopon_core::{AttestedSubject, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject};
 use dekopon_policy::{PolicyContext, PolicyEngine, PolicyRequest, PolicyTarget, PolicyWorld};
 use dekopon_provider_sdk::EffectKind;
 
 fn broker_fixture() -> serde_yaml_ng::Value {
     serde_yaml_ng::from_str(include_str!("fixtures/broker.yaml")).expect("valid broker fixture")
+}
+
+fn fixture_secret_world(world: PolicyWorld) -> PolicyWorld {
+    world.with_secrets(
+        [
+            "slack-history",
+            "slack-history-agent",
+            "discord-history",
+            "discord-history-agent",
+        ]
+        .map(|name| {
+            format!("drn:secret:chat/{name}")
+                .parse()
+                .expect("fixture secret")
+        }),
+    )
 }
 
 #[test]
@@ -16,11 +32,13 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() {
     grant.validate().expect("valid grant");
     let directory = IdentityDirectory::new([
         (
-            "slack.tfixture.ufixture".parse().expect("slack subject"),
+            "drn:slack:user:tfixture:ufixture"
+                .parse()
+                .expect("slack subject"),
             "test-user".parse().expect("principal"),
         ),
         (
-            "discord.123456789012345678"
+            "drn:discord:user::123456789012345678"
                 .parse()
                 .expect("discord subject"),
             "test-user".parse().expect("principal"),
@@ -41,23 +59,26 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() {
         ],
     )
     .expect("world");
-    let engine =
-        PolicyEngine::new(include_str!("fixtures/policies.cedar"), &world).expect("policy");
+    let engine = PolicyEngine::new(
+        include_str!("fixtures/policies.cedar"),
+        &fixture_secret_world(world),
+    )
+    .expect("policy");
     for (subject, transport, action) in [
         (
-            "slack.tfixture.ufixture",
+            "drn:slack:user:tfixture:ufixture",
             "slack.test",
             "chat.slack.history.read",
         ),
         (
-            "discord.123456789012345678",
+            "drn:discord:user::123456789012345678",
             "discord.test",
             "chat.discord.history.read",
         ),
     ] {
-        let subject: ExternalSubject = subject.parse().expect("valid subject");
+        let subject: Subject = subject.parse().expect("valid subject");
         assert!(
-            grant.permits(&subject),
+            grant.permits(&AttestedSubject::one(subject.clone()).expect("attested subject")),
             "attestor must admit mapped {subject:?}"
         );
         let principal = directory.resolve(&subject).expect("mapped subject").clone();
@@ -81,11 +102,11 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() {
             "mapped attested {subject:?} may invoke {action}: {decision:?}"
         );
     }
-    let foreign: ExternalSubject = "discord.987654321098765432"
+    let foreign: Subject = "drn:discord:user::987654321098765432"
         .parse()
         .expect("foreign subject");
     assert!(
-        !grant.permits(&foreign),
+        !grant.permits(&AttestedSubject::one(foreign.clone()).expect("attested subject")),
         "unmapped namespace must not become an attestation"
     );
     assert!(directory.resolve(&foreign).is_none());
@@ -114,8 +135,11 @@ fn cedar_allows_only_the_matching_transport_and_read_action() {
         ],
     )
     .expect("policy world");
-    let engine =
-        PolicyEngine::new(include_str!("fixtures/policies.cedar"), &world).expect("broker policy");
+    let engine = PolicyEngine::new(
+        include_str!("fixtures/policies.cedar"),
+        &fixture_secret_world(world),
+    )
+    .expect("broker policy");
     for (action, transport) in [
         ("chat.slack.history.read", "slack.test"),
         ("chat.discord.history.read", "discord.test"),
