@@ -20,8 +20,14 @@ const MAX_TEXT: usize = 4096;
 const FOOTER_CHEVRON: &str = "\u{203a} ";
 const FOOTER_MARKER: &str = "dekopon-footer:";
 
+const CHAT_HELP: &str = "\
+  chat slack get last N           up to the N newest reachable messages (1-100) of this Slack thread
+  chat slack import TS FILE_ID    import a file attached to a message in this thread
+  chat discord get last N         up to the N newest messages (1-100) of this Discord conversation
+In a one-to-one direct message you need no mention and no `follow`.";
+
 #[derive(Parser)]
-#[command(name = "chat", version, subcommand_required = true)]
+#[command(name = "chat", version, about = <Chat as Provider>::DESCRIPTION, after_help = CHAT_HELP, subcommand_required = true)]
 pub struct Args {
     #[command(subcommand)]
     platform: Platform,
@@ -29,10 +35,12 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Platform {
+    /// Read this Slack thread or import its files
     Slack {
         #[command(subcommand)]
         action: SlackAction,
     },
+    /// Read this Discord conversation
     Discord {
         #[command(subcommand)]
         action: Action,
@@ -41,6 +49,7 @@ enum Platform {
 
 #[derive(Subcommand)]
 enum SlackAction {
+    /// Read recent messages
     Get {
         #[command(subcommand)]
         selection: Selection,
@@ -51,6 +60,7 @@ enum SlackAction {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Read recent messages
     Get {
         #[command(subcommand)]
         selection: Selection,
@@ -59,6 +69,7 @@ enum Action {
 
 #[derive(Subcommand)]
 enum Selection {
+    /// Up to the COUNT newest reachable messages, 1-100
     Last { count: u8 },
 }
 

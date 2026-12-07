@@ -278,3 +278,49 @@ fn assert_slack_trailer_projection(result: &Value, cases: &[Value]) {
         }
     }
 }
+
+#[test]
+fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
+    let help = |words: &[&str]| {
+        let argv = words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>();
+        let CommandRunOutcome::Rendered {
+            stdout,
+            stderr,
+            status,
+        } = provider::command::<Chat>(&argv, false)
+        else {
+            panic!("expected rendered help")
+        };
+        assert_eq!(status, 0);
+        assert!(stderr.is_empty());
+        stdout
+    };
+    let root = help(&["--help"]);
+    assert!(root.contains(<Chat as Provider>::DESCRIPTION));
+    for verb in ["slack", "discord"] {
+        assert!(root.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix(verb)
+                .is_some_and(|rest| !rest.trim().is_empty())
+        }));
+    }
+    assert!(root.contains("chat slack get last N"));
+    assert!(root.contains("chat slack import TS FILE_ID"));
+    assert!(root.contains("chat discord get last N"));
+    assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
+    for (words, verb) in [
+        (&["slack", "--help"][..], "get"),
+        (&["slack", "get", "--help"][..], "last"),
+        (&["discord", "get", "--help"][..], "last"),
+    ] {
+        let page = help(words);
+        assert!(page.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix(verb)
+                .is_some_and(|rest| !rest.trim().is_empty())
+        }));
+    }
+}
