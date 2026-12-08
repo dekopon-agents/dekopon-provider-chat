@@ -14,6 +14,8 @@ fn fixture_secret_world(world: PolicyWorld) -> PolicyWorld {
             "slack-history-agent",
             "slack-threads",
             "slack-threads-agent",
+            "slack-roster",
+            "slack-roster-agent",
             "discord-history",
             "discord-history-agent",
         ]
@@ -62,6 +64,10 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() {
                 "chat.slack.threads.read".parse().expect("threads action"),
                 "chat".parse().expect("provider"),
             ),
+            (
+                "chat.slack.members.read".parse().expect("roster action"),
+                "chat".parse().expect("provider"),
+            ),
         ],
     )
     .expect("world");
@@ -75,6 +81,11 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() {
             "drn:slack:user:tfixture:ufixture",
             "slack.test",
             "chat.slack.history.read",
+        ),
+        (
+            "drn:slack:user:tfixture:ufixture",
+            "slack.test",
+            "chat.slack.members.read",
         ),
         (
             "drn:discord:user::123456789012345678",
@@ -136,6 +147,10 @@ fn cedar_allows_only_the_matching_transport_and_read_action() {
             ),
             (
                 "chat.slack.threads.read".parse().expect("action"),
+                provider.clone(),
+            ),
+            (
+                "chat.slack.members.read".parse().expect("action"),
                 provider.clone(),
             ),
             (
@@ -209,7 +224,7 @@ fn cedar_allows_only_the_matching_transport_and_read_action() {
             .as_mapping()
             .expect("capabilities")
             .len(),
-        3
+        4
     );
 }
 
@@ -224,6 +239,7 @@ fn threads_read_is_granted_separately_from_history_read() {
                 [
                     "chat.slack.history.read",
                     "chat.slack.threads.read",
+                    "chat.slack.members.read",
                     "chat.discord.history.read",
                 ]
                 .map(|action| (action.parse().expect("action"), provider.clone())),
@@ -254,6 +270,8 @@ fn threads_read_is_granted_separately_from_history_read() {
     let full = PolicyEngine::new(policies, &world()).expect("fixture policy");
     assert!(authorize(&full, "chat.slack.threads.read", "slack.test"));
     assert!(!authorize(&full, "chat.slack.threads.read", "discord.test"));
+    assert!(authorize(&full, "chat.slack.members.read", "slack.test"));
+    assert!(!authorize(&full, "chat.slack.members.read", "discord.test"));
     let history_only = policies
         .split("\n\n")
         .filter(|block| !block.contains("chat.slack.threads.read"))

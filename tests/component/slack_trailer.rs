@@ -43,6 +43,66 @@ fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
         .into(),
         stdout: Vec::new(),
     };
+    let (exit, data) = run_mounted(
+        script,
+        "chat.slack.history.read",
+        &json!({"count": cases.len()}),
+    )?;
+    assert_eq!(exit, Ok(()));
+    assert!(data.replies.is_empty());
+    let result = serde_json::from_slice(&data.stdout).unwrap();
+    assert_slack_trailer_projection(&result, cases);
+    Ok(())
+}
+
+#[test]
+fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Result<()> {
+    let reply = |uri: &str, body: Value| (uri.to_owned(), serde_json::to_vec(&body).unwrap());
+    let script = SlackScript {
+        replies: [
+            reply(
+                "https://slack.com/api/conversations.members?limit=200",
+                json!({"ok":true,"members":["U1","W2"],"response_metadata":{"next_cursor":"c=1"}}),
+            ),
+            reply(
+                "https://slack.com/api/conversations.members?limit=200&cursor=c%3D1",
+                json!({"ok":true,"members":["W2","UB"],"response_metadata":{"next_cursor":""}}),
+            ),
+            reply(
+                "https://slack.com/api/users.info?user=U1",
+                json!({"ok":true,"user":{"name":"one","profile":{"display_name":"Uno","real_name":"One"}}}),
+            ),
+            reply(
+                "https://slack.com/api/users.info?user=W2",
+                json!({"ok":true,"user":{"name":"two","profile":{}}}),
+            ),
+            reply(
+                "https://slack.com/api/users.info?user=UB",
+                json!({"ok":true,"user":{"name":"bot","is_bot":true,"profile":{}}}),
+            ),
+        ]
+        .into(),
+        stdout: Vec::new(),
+    };
+    let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
+    assert_eq!(exit, Ok(()));
+    assert!(data.replies.is_empty());
+    let roster: Value = serde_json::from_slice(&data.stdout).unwrap();
+    assert_eq!(
+        roster,
+        json!({"members":[
+            {"id":"U1","name":"one","realName":"One","displayName":"Uno"},
+            {"id":"W2","name":"two","realName":null,"displayName":null},
+        ]})
+    );
+    Ok(())
+}
+
+fn run_mounted(
+    script: SlackScript,
+    capability: &str,
+    input: &Value,
+) -> Result<(std::result::Result<(), u8>, SlackScript)> {
     let engine = Engine::default();
     let artifact = Component::from_file(&engine, component())?;
     let mut linker = Linker::<SlackScript>::new(&engine);
@@ -101,18 +161,8 @@ fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
     let instance = linker.instantiate(&mut store, &artifact)?;
     let invoke = instance
         .get_typed_func::<(&str, &str), (std::result::Result<(), u8>,)>(&mut store, "invoke")?;
-    let (exit,) = invoke.call(
-        &mut store,
-        (
-            "chat.slack.history.read",
-            &json!({"count": cases.len()}).to_string(),
-        ),
-    )?;
-    assert_eq!(exit, Ok(()));
-    assert!(store.data().replies.is_empty());
-    let result = serde_json::from_slice(&store.data().stdout).unwrap();
-    assert_slack_trailer_projection(&result, cases);
-    Ok(())
+    let (exit,) = invoke.call(&mut store, (capability, &input.to_string()))?;
+    Ok((exit, store.into_data()))
 }
 
 #[derive(Clone, Copy, wasmtime::component::ComponentType, wasmtime::component::Lower)]

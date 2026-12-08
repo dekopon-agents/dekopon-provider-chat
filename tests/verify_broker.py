@@ -13,7 +13,7 @@ FIXTURE = ROOT / "tests" / "fixtures"
 BROKER = os.environ.get("DEKOPON_BROKERD", "dekopon-brokerd")
 COMPONENT = pathlib.Path(os.environ.get("DEKOPON_PROVIDER_COMPONENT", ROOT / "chat-provider.wasm"))
 SECRET_NAMES = (
-    "slack-history", "slack-history-agent", "slack-threads", "slack-threads-agent",
+    "slack-history", "slack-history-agent", "slack-threads", "slack-threads-agent", "slack-roster", "slack-roster-agent",
     "discord-history", "discord-history-agent",
 )
 
@@ -66,6 +66,7 @@ def main():
     capabilities = {
         "slack-history": "chat.slack.history.read",
         "slack-threads": "chat.slack.threads.read",
+        "slack-roster": "chat.slack.members.read",
         "discord-history": "chat.discord.history.read",
     }
     for only, capability in capabilities.items():
