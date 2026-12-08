@@ -335,3 +335,30 @@ async fn threads_guest_channel_unlisted_keys_and_auth_test_queries_deny_before_d
     )
     .await;
 }
+
+#[test]
+fn threads_budget_covers_three_listing_pages_and_a_thread_read() {
+    let fixture: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(include_str!("fixtures/broker.yaml")).expect("broker fixture");
+    let requests = fixture["capabilities"]["chat"]["capabilities"]["chat.slack.threads.read"]
+        ["constraints"]["http"]["maxRequests"]
+        .as_u64()
+        .expect("maxRequests");
+    assert!(requests >= 3, "{requests}");
+    let secrets: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(include_str!("fixtures/secret-map.yaml")).expect("secret map");
+    let injections = secrets["secrets"]
+        .as_sequence()
+        .expect("secrets")
+        .iter()
+        .flat_map(|secret| secret["bindings"].as_sequence().expect("bindings"))
+        .filter(|binding| {
+            binding["capabilities"]
+                .as_sequence()
+                .is_some_and(|ids| ids.iter().any(|id| id == "chat.slack.threads.read"))
+        })
+        .map(|binding| binding["maxInjections"].as_u64().expect("maxInjections"))
+        .collect::<Vec<_>>();
+    assert_eq!(injections.len(), 2);
+    assert!(injections.iter().all(|&n| n >= 3), "{injections:?}");
+}

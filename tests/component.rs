@@ -322,6 +322,12 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
         "  chat slack get thread TS last N  up to the N newest reachable messages (1-100) of thread TS here\n"
     ));
     assert_eq!(root, help(&["--help"]));
+    assert!(root.lines().any(|line| {
+        line.trim_start().starts_with("slack")
+            && line.ends_with(
+                "Read this Slack conversation's threads, or import a file from this thread",
+            )
+    }));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
     for (words, verb) in [
         (&["slack", "--help"][..], "get"),
@@ -342,6 +348,37 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
 #[test]
 fn component_refuses_a_non_canonical_thread_before_any_request()
 -> Result<(), Box<dyn std::error::Error>> {
+    let call = |input: &Value| -> Result<_, Box<dyn std::error::Error>> {
+        let run = Harness::<Chat>::get(component()).http(HttpScript::new(
+            "localhost",
+            "GET",
+            response(json!({"ok":true,"messages":[]})),
+        ));
+        let origin = run.origin().expect("script origin").to_owned();
+        let output = run
+            .settings(json!({"slackBaseUrl": origin}))
+            .call("chat.slack.threads.read", input.clone())?;
+        Ok((origin, output))
+    };
+    for (input, path) in [
+        (
+            json!({"thread":{"ts":"1760000000.000001","count":1}}),
+            "/api/conversations.replies?ts=1760000000.000001&limit=20",
+        ),
+        (json!({}), "/api/conversations.history?limit=100"),
+    ] {
+        let (origin, read) = call(&input)?;
+        assert_eq!(read.status, 0, "{input}: {}", read.stderr);
+        assert_eq!(read.http_calls.len(), 1, "{input}");
+        let request = read.http_request.expect("script observed the read");
+        assert_eq!(request.uri, format!("{origin}{path}"));
+        assert!(
+            request
+                .headers
+                .iter()
+                .all(|h| !h.name.eq_ignore_ascii_case("authorization"))
+        );
+    }
     for input in [
         json!({"thread":{"ts":"1760000000.1","count":1}}),
         json!({"thread":{"ts":"0760000000.000001","count":1}}),
@@ -351,15 +388,10 @@ fn component_refuses_a_non_canonical_thread_before_any_request()
         json!({"since":"1760000000.000001","thread":{"ts":"1760000000.000001","count":1}}),
         json!({"channel":"Cforeign"}),
     ] {
-        let refused = Harness::<Chat>::get(component())
-            .http(HttpScript::new(
-                "localhost",
-                "GET",
-                response(json!({"ok":true,"messages":[]})),
-            ))
-            .call("chat.slack.threads.read", input.clone())?;
+        let (_, refused) = call(&input)?;
         assert_ne!(refused.status, 0, "{input}");
         assert!(refused.http_calls.is_empty(), "{input}");
+        assert!(refused.http_request.is_none(), "{input}");
     }
     Ok(())
 }

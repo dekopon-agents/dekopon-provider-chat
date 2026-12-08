@@ -41,7 +41,7 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Platform {
-    /// Read this Slack conversation's threads or import their files
+    /// Read this Slack conversation's threads, or import a file from this thread
     Slack {
         #[command(subcommand)]
         action: SlackAction,
@@ -787,7 +787,7 @@ fn list_slack_threads(
                 .thread_ts
                 .as_deref()
                 .is_some_and(|thread| thread != root.ts)
-                || !seen.insert(started)
+                || seen.contains(&started)
             {
                 continue;
             }
@@ -799,6 +799,7 @@ fn list_slack_threads(
             if since.is_some_and(|since| activity <= since) {
                 continue;
             }
+            seen.insert(started);
             threads.push((
                 activity,
                 started,
@@ -1941,6 +1942,32 @@ mod tests {
     }
 
     #[test]
+    fn native_slack_threads_keep_a_repeated_root_whose_later_copy_qualifies_for_since() {
+        let mut calls = 0;
+        let listed = list_slack_threads(Some("1760000220.000000"), &SLACK, &mut |_| {
+            calls += 1;
+            let latest = if calls == 1 {
+                "1760000210.000000"
+            } else {
+                "1760000400.000000"
+            };
+            response(
+                200,
+                json!({"ok":true,"has_more":calls == 1,
+                "response_metadata":{"next_cursor":"next"},
+                "messages":[root("1760000100.000000", 3, Some(latest), "moving thread")]}),
+            )
+        })
+        .expect("listing");
+        assert_eq!(calls, 2);
+        assert_eq!(
+            serde_json::to_value(&listed.threads).expect("output"),
+            json!([{"ts":"1760000100.000000","replies":3,
+                "latest_reply":"1760000400.000000","text":"moving thread"}])
+        );
+    }
+
+    #[test]
     fn native_slack_threads_bound_the_root_text() {
         let long = "a".repeat(ROOT_TEXT * 2);
         let listed = list_slack_threads(None, &SLACK, &mut |_| {
@@ -2222,7 +2249,7 @@ mod tests {
     }
 
     #[test]
-    fn native_slack_ts_grammar_matches_dekopon_core_and_the_input_schemas() {
+    fn native_slack_ts_grammar_matches_dekopon_core_0_106_table_and_the_input_schemas() {
         for ts in [
             "1712345678.000100",
             "1712345678.000101",
