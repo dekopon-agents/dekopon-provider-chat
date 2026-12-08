@@ -3,7 +3,7 @@ mod slack_trailer;
 
 use dekopon_chat_provider::Chat;
 use dekopon_provider_sdk::provider::{Provider, Response};
-use dekopon_provider_sdk::{CommandRunOutcome, EffectKind, provider};
+use dekopon_provider_sdk::{CommandRunOutcome, EffectKind, RiskLevel, provider};
 use dekopon_provider_sdk_testkit::{Harness, HttpScript, Native, conformance};
 use serde_json::{Value, json};
 
@@ -25,7 +25,7 @@ fn response(body: Value) -> Response {
 fn history_is_read_only_and_slack_import_is_local() {
     let manifest = provider::manifest::<Chat>().expect("manifest");
     assert_eq!(<Chat as Provider>::COMMAND_WORDS, &["chat"]);
-    assert_eq!(manifest.capabilities.len(), 4);
+    assert_eq!(manifest.capabilities.len(), 5);
     assert_eq!(
         manifest.capabilities[0].id.as_str(),
         "chat.slack.history.read"
@@ -46,6 +46,21 @@ fn history_is_read_only_and_slack_import_is_local() {
         "chat.slack.threads.read"
     );
     assert_eq!(manifest.capabilities[3].effect, EffectKind::ReadOnly);
+    assert_eq!(
+        manifest.capabilities[4].id.as_str(),
+        "chat.slack.members.read"
+    );
+    assert_eq!(manifest.capabilities[4].effect, EffectKind::ReadOnly);
+    assert_eq!(manifest.capabilities[4].risk, RiskLevel::Low);
+    assert_eq!(
+        manifest.capabilities[4].input_schema["additionalProperties"],
+        false
+    );
+    assert!(
+        manifest.capabilities[4].input_schema["properties"]
+            .as_object()
+            .is_none_or(|properties| properties.is_empty())
+    );
     for words in [
         ["send", "hello", "now", ""],
         ["slack", "get", "last", "0"],
@@ -329,6 +344,14 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
             )
     }));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
+    assert!(
+        root.contains("  chat slack members               the people in this Slack conversation")
+    );
+    assert!(root.contains(
+        "To mention someone in Slack, write `<@ID>` using the asker's own Slack mention of that person in this conversation or one unambiguous `chat slack members` match. If neither identifies them, ask the asker to @-mention them. Never take an id from your own earlier replies, and never make one up."
+    ));
+    assert!(root.len() < 2048, "{} bytes", root.len());
+    assert!(!root.contains("<@U") && !root.contains("<@W"));
     for (words, verb) in [
         (&["slack", "--help"][..], "get"),
         (&["slack", "get", "--help"][..], "last"),
@@ -475,4 +498,28 @@ fn native_slack_base_url_setting_replaces_only_the_slack_origin() {
             .uri
             .starts_with("https://discord.com/")
     );
+}
+
+#[test]
+fn component_slack_members_over_budget_is_a_typed_failure_with_no_partial_roster()
+-> Result<(), Box<dyn std::error::Error>> {
+    let members = (0..33).map(|n| format!("U{n}")).collect::<Vec<_>>();
+    let run = Harness::<Chat>::get(component()).http(HttpScript::new(
+        "localhost",
+        "GET",
+        response(json!({"ok":true,"members":members})),
+    ));
+    let origin = run.origin().expect("script origin").to_owned();
+    let read = run
+        .settings(json!({"slackBaseUrl": origin}))
+        .call("chat.slack.members.read", json!({}))?;
+    assert_ne!(read.status, 0);
+    assert!(read.stdout.is_empty());
+    assert!(read.stderr.contains("33 members"), "{}", read.stderr);
+    assert_eq!(read.http_calls.len(), 1);
+    let refused = Harness::<Chat>::get(component())
+        .call("chat.slack.members.read", json!({"channel":"C1"}))?;
+    assert_ne!(refused.status, 0);
+    assert!(refused.http_calls.is_empty());
+    Ok(())
 }

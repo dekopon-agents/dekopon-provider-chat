@@ -3,6 +3,8 @@ socketPath: SOCKET_PATH
 secretMapPath: secret-map.yaml
 policiesPath: policies.cedar
 strict: true
+hostLimits:
+  maxHttpRequests: 33
 providers:
   - chat-provider.wasm
 agents:
@@ -10,6 +12,7 @@ agents:
     secrets:
       drn:secret:chat/slack-history: drn:secret:chat/slack-history-agent
       drn:secret:chat/slack-threads: drn:secret:chat/slack-threads-agent
+      drn:secret:chat/slack-roster: drn:secret:chat/slack-roster-agent
       drn:secret:chat/discord-history: drn:secret:chat/discord-history-agent
 principals:
   test-user: { subjects: [drn:slack:user:tfixture:ufixture, drn:discord:user::123456789012345678] }
@@ -65,6 +68,26 @@ capabilities:
                   allowed: [ts, limit, cursor]
               - method: GET
                 path: /api/auth.test
+      chat.slack.members.read:
+        defaultSecretUse: { drn: "drn:secret:chat/slack-roster", sink: httpBearer }
+        constraints:
+          timeoutMs: 10000
+          http:
+            allowedHosts: [slack.com]
+            allowedMethods: [GET]
+            maxRequests: 33
+            maxRequestBytes: 1024
+            maxResponseBytes: 524288
+            requestTemplates:
+              - method: GET
+                path: /api/conversations.members
+                query:
+                  pinned: {channel: conversation.id}
+                  allowed: [limit, cursor]
+              - method: GET
+                path: /api/users.info
+                query:
+                  allowed: [user]
       chat.discord.history.read:
         defaultSecretUse: { drn: "drn:secret:chat/discord-history", sink: httpBot }
         constraints:

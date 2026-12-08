@@ -29,7 +29,10 @@ async fn denied(thread: bool, method: &str, uri: &str) {
 async fn denied_by(capability: &str, thread: bool, method: &str, uri: &str) {
     let mut client = BufferedHttpClient::authorized(
         constraints(capability),
-        HttpHostCeilings::default(),
+        HttpHostCeilings {
+            max_requests: 33,
+            ..HttpHostCeilings::default()
+        },
         Duration::from_secs(2),
     )
     .expect("valid constraint")
@@ -361,4 +364,37 @@ fn threads_budget_covers_three_listing_pages_and_a_thread_read() {
         .collect::<Vec<_>>();
     assert_eq!(injections.len(), 2);
     assert!(injections.iter().all(|&n| n >= 3), "{injections:?}");
+}
+
+#[tokio::test]
+async fn roster_requests_outside_the_template_deny_before_dns() {
+    for (method, uri) in [
+        (
+            "GET",
+            "/api/conversations.members?limit=200&channel=Cforeign",
+        ),
+        ("GET", "/api/conversations.members?limit=200&user=Uother"),
+        ("GET", "/api/users.info?user=U1&include_locale=true"),
+        ("GET", "/api/users.list?limit=200"),
+        ("GET", "/api/conversations.replies?limit=5"),
+        ("POST", "/api/conversations.members?limit=200"),
+        ("POST", "/api/users.info?user=U1"),
+    ] {
+        denied_by("slack.members", true, method, uri).await;
+    }
+}
+
+#[tokio::test]
+async fn roster_budget_of_33_fits_the_template_grant() {
+    let grant = constraints("slack.members");
+    assert_eq!(grant.max_requests, 33);
+    BufferedHttpClient::authorized(
+        grant,
+        HttpHostCeilings {
+            max_requests: 33,
+            ..HttpHostCeilings::default()
+        },
+        Duration::from_secs(2),
+    )
+    .expect("33 requests fit a raised ceiling");
 }
