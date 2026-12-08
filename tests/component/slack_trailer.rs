@@ -13,6 +13,7 @@ struct Writer;
 struct SlackScript {
     replies: VecDeque<(String, Vec<u8>)>,
     stdout: Vec<u8>,
+    stderr: String,
 }
 
 #[test]
@@ -42,6 +43,7 @@ fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
         ]
         .into(),
         stdout: Vec::new(),
+        stderr: String::new(),
     };
     let (exit, data) = run_mounted(
         script,
@@ -62,7 +64,7 @@ fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Res
         replies: [
             reply(
                 "https://slack.com/api/conversations.members?limit=200",
-                json!({"ok":true,"members":["U1","W2"],"response_metadata":{"next_cursor":"c=1"}}),
+                json!({"ok":true,"members":["U1","W2","UD"],"response_metadata":{"next_cursor":"c=1"}}),
             ),
             reply(
                 "https://slack.com/api/conversations.members?limit=200&cursor=c%3D1",
@@ -77,12 +79,17 @@ fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Res
                 json!({"ok":true,"user":{"name":"two","profile":{}}}),
             ),
             reply(
+                "https://slack.com/api/users.info?user=UD",
+                json!({"ok":true,"user":{"name":"gone","deleted":true,"profile":{}}}),
+            ),
+            reply(
                 "https://slack.com/api/users.info?user=UB",
                 json!({"ok":true,"user":{"name":"bot","is_bot":true,"profile":{}}}),
             ),
         ]
         .into(),
         stdout: Vec::new(),
+        stderr: String::new(),
     };
     let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
     assert_eq!(exit, Ok(()));
@@ -95,6 +102,51 @@ fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Res
             {"id":"W2","name":"two","realName":null,"displayName":null},
         ]})
     );
+    Ok(())
+}
+
+#[test]
+fn mounted_slack_members_with_a_continuing_cursor_fails_at_least_with_empty_stdout() -> Result<()> {
+    let members = (0..32).map(|n| format!("U{n}")).collect::<Vec<_>>();
+    let script = SlackScript {
+        replies: [(
+            "https://slack.com/api/conversations.members?limit=200".to_owned(),
+            serde_json::to_vec(&json!({"ok":true,"members":members,
+                "response_metadata":{"next_cursor":"more"}}))
+            .unwrap(),
+        )]
+        .into(),
+        stdout: Vec::new(),
+        stderr: String::new(),
+    };
+    let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
+    assert_ne!(exit, Ok(()));
+    assert!(data.stdout.is_empty());
+    assert!(
+        data.stderr.contains("at least 32 members"),
+        "{}",
+        data.stderr
+    );
+    assert!(data.replies.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mounted_slack_members_missing_scope_fails_with_empty_stdout() -> Result<()> {
+    let script = SlackScript {
+        replies: [(
+            "https://slack.com/api/conversations.members?limit=200".to_owned(),
+            serde_json::to_vec(&json!({"ok":false,"error":"missing_scope","secret":"x"})).unwrap(),
+        )]
+        .into(),
+        stdout: Vec::new(),
+        stderr: String::new(),
+    };
+    let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
+    assert_ne!(exit, Ok(()));
+    assert!(data.stdout.is_empty());
+    assert!(data.stderr.contains("lacks a scope"), "{}", data.stderr);
+    assert!(!data.stderr.contains("secret"));
     Ok(())
 }
 
@@ -153,6 +205,13 @@ fn run_mounted(
             }
             stdout.extend(bytes);
             Ok((Ok(()),))
+        },
+    )?;
+    streams.func_wrap(
+        "write-stderr",
+        |mut store: StoreContextMut<'_, SlackScript>, (text,): (String,)| {
+            store.data_mut().stderr.push_str(&text);
+            Ok(())
         },
     )?;
     linker.define_unknown_imports_as_traps(&artifact)?;
