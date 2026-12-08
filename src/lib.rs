@@ -22,6 +22,7 @@ const THREAD_PAGE: usize = 100;
 const THREAD_PAGES: usize = 3;
 const FOOTER_CHEVRON: &str = "\u{203a} ";
 const FOOTER_MARKER: &str = "dekopon-footer:";
+const SLACK_TS_PATTERN: &str = r"^[1-9][0-9]{9}\.[0-9]{6}$";
 
 const CHAT_HELP: &str = "\
   chat slack get last N            up to the N newest reachable messages (1-100) of this Slack thread
@@ -358,7 +359,7 @@ fn slack_origin() -> Base {
 #[serde(deny_unknown_fields)]
 pub struct ThreadsInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(regex(pattern = r"^[1-9][0-9]{9}\.[0-9]{6}$"))]
+    #[schemars(regex(pattern = SLACK_TS_PATTERN))]
     since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread: Option<ThreadRead>,
@@ -367,7 +368,7 @@ pub struct ThreadsInput {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadRead {
-    #[schemars(regex(pattern = r"^[1-9][0-9]{9}\.[0-9]{6}$"))]
+    #[schemars(regex(pattern = SLACK_TS_PATTERN))]
     ts: String,
     #[schemars(range(min = 1, max = 100))]
     count: u8,
@@ -748,6 +749,7 @@ fn list_slack_threads(
         None => None,
     };
     let mut threads = Vec::<((u64, u64), (u64, u64), ThreadSummary)>::new();
+    let mut seen = std::collections::BTreeSet::new();
     let mut cursor = None::<String>;
     let mut truncated = false;
     for page_number in 0..THREAD_PAGES {
@@ -785,7 +787,7 @@ fn list_slack_threads(
                 .thread_ts
                 .as_deref()
                 .is_some_and(|thread| thread != root.ts)
-                || threads.iter().any(|(_, seen, _)| *seen == started)
+                || !seen.insert(started)
             {
                 continue;
             }
@@ -1911,6 +1913,34 @@ mod tests {
     }
 
     #[test]
+    fn native_slack_threads_list_a_root_repeated_across_pages_once() {
+        let mut calls = 0;
+        let listed = list_slack_threads(None, &SLACK, &mut |_| {
+            calls += 1;
+            response(
+                200,
+                json!({"ok":true,"has_more":calls == 1,
+                "response_metadata":{"next_cursor":"next"},
+                "messages":[root("1760000000.000002", 0, None, "repeated"),
+                    root(&format!("1760000000.00000{}", calls + 2), 0, None, "fresh")]}),
+            )
+        })
+        .expect("listing");
+        assert_eq!(
+            listed
+                .threads
+                .iter()
+                .map(|t| t.ts.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "1760000000.000004",
+                "1760000000.000003",
+                "1760000000.000002"
+            ]
+        );
+    }
+
+    #[test]
     fn native_slack_threads_bound_the_root_text() {
         let long = "a".repeat(ROOT_TEXT * 2);
         let listed = list_slack_threads(None, &SLACK, &mut |_| {
@@ -2189,5 +2219,47 @@ mod tests {
             ]
         );
         assert_eq!(result.messages[0].text, "Synthetic answer.");
+    }
+
+    #[test]
+    fn native_slack_ts_grammar_matches_dekopon_core_and_the_input_schemas() {
+        for ts in [
+            "1712345678.000100",
+            "1712345678.000101",
+            "1760000000.000001",
+            "9999999999.999999",
+        ] {
+            assert!(canonical_ts(ts), "{ts}");
+        }
+        for ts in [
+            "01712345678.000101",
+            "1712345678.1",
+            "171234567.000101",
+            "0712345678.000101",
+            "1712345678.0001000",
+            "1712345678.00010",
+            "1712345678",
+            "1712345678.",
+            ".000101",
+            "1712345678.00010a",
+            "+712345678.000101",
+            " 1712345678.000101",
+            "1712345678.000101 ",
+            "",
+        ] {
+            assert!(!canonical_ts(ts), "{ts}");
+        }
+        let manifest = dekopon_provider_sdk::provider::manifest::<Chat>().expect("manifest");
+        let threads = manifest
+            .capabilities
+            .iter()
+            .find(|capability| capability.id.as_str() == "chat.slack.threads.read")
+            .expect("threads capability");
+        let patterns = threads
+            .input_schema
+            .to_string()
+            .matches(&serde_json::to_string(SLACK_TS_PATTERN).expect("pattern"))
+            .count();
+        assert_eq!(patterns, 2, "{}", threads.input_schema);
     }
 }
