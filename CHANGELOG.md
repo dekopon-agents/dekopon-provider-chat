@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recognize versioned bot trailers in Slack history.
 - Update the build and test dependencies to patched Wasmtime and wasm-tools 1.264.0.
 
+## [0.2.2] - 2026-12-07
+
+### Changed
+
+- `chat --help` describes every chat verb and states the DM rule.
+
+### Security
+
+- Update `serde_json` to 1.0.157 to clear RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ## [0.1.1] - 2026-11-05
 
 ### Fixed
