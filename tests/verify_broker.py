@@ -12,7 +12,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests" / "fixtures"
 BROKER = os.environ.get("DEKOPON_BROKERD", "dekopon-brokerd")
 COMPONENT = pathlib.Path(os.environ.get("DEKOPON_PROVIDER_COMPONENT", ROOT / "chat-provider.wasm"))
-SECRET_NAMES = ("slack-history", "slack-history-agent", "discord-history", "discord-history-agent")
+SECRET_NAMES = (
+    "slack-history", "slack-history-agent", "slack-threads", "slack-threads-agent",
+    "discord-history", "discord-history-agent",
+)
 
 
 def command(*argv):
@@ -60,29 +63,34 @@ def fixture():
 
 def main():
     assert command("--version").stdout.strip() == "dekopon-brokerd 0.106.0"
-    for only in ("slack", "discord"):
+    capabilities = {
+        "slack-history": "chat.slack.history.read",
+        "slack-threads": "chat.slack.threads.read",
+        "discord-history": "chat.discord.history.read",
+    }
+    for only, capability in capabilities.items():
         temporary, path = fixture()
         try:
             config = path / "broker.yaml"
             text = config.read_text()
-            if only == "slack":
-                text = text.split("      chat.discord.history.read:")[0]
-            else:
-                text = text[:text.index("      chat.slack.history.read:")] + text[text.index("      chat.discord.history.read:"):]
+            starts = sorted(text.index(f"      {name}:\n") for name in capabilities.values())
+            own = text.index(f"      {capability}:\n")
+            end = next((start for start in starts if start > own), len(text))
+            text = text[:starts[0]] + text[own:end]
             config.write_text("".join(
                 line for line in text.splitlines(keepends=True)
-                if not line.startswith("      drn:secret:chat/") or f"/{only}-history:" in line
+                if not line.startswith("      drn:secret:chat/") or f"/{only}:" in line
             ))
             secret_map = path / "secret-map.yaml"
             heading, *entries = secret_map.read_text().split("  - drn:")
             secret_map.write_text(heading + "".join(
                 f"  - drn:{entry}" for entry in entries
-                if entry.startswith(f" drn:secret:chat/{only}-history")
+                if entry.startswith(f" drn:secret:chat/{only}")
             ))
             policy = path / "policies.cedar"
             blocks = policy.read_text().strip().split("\n\n")
             policy.write_text("\n\n".join(
-                block for block in blocks if f"{only}-history-" in block
+                block for block in blocks if f'@id("{only}-' in block
             ) + "\n")
             checked = command("check", config)
             assert checked.returncode == 0, (only, checked.stdout, checked.stderr)

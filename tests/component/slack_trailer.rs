@@ -75,6 +75,12 @@ fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
         result[0] = Val::Result(Ok(Some(Box::new(response))));
         Ok(())
     })?;
+    linker
+        .instance("dekopon:settings/config@0.1.0")?
+        .func_new("get", |_, _, _, result| {
+            result[0] = Val::Option(None);
+            Ok(())
+        })?;
     let mut streams = linker.instance("dekopon:stdio/streams@0.1.0")?;
     streams.resource("writer", ResourceType::host::<Writer>(), |_, _| Ok(()))?;
     streams.func_wrap("stdout", |_, (): ()| Ok((Resource::<Writer>::new_own(1),)))?;

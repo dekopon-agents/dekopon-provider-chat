@@ -3,7 +3,7 @@ mod slack_trailer;
 use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{
-    Capability, Code, Failure, Http, Proposal, Provider, Stdout, Usage,
+    Capability, Code, Failure, Http, Proposal, Provider, Settings, Stdout, Usage,
 };
 use dekopon_provider_sdk::provider::{HttpError, HttpErrorCode, Request, Response};
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
@@ -17,13 +17,19 @@ const SLACK: Base = Base::from_static("https://slack.com");
 const DISCORD: Base = Base::from_static("https://discord.com");
 const MAX_COUNT: u8 = 100;
 const MAX_TEXT: usize = 4096;
+const ROOT_TEXT: usize = 280;
+const THREAD_PAGE: usize = 100;
+const THREAD_PAGES: usize = 3;
 const FOOTER_CHEVRON: &str = "\u{203a} ";
 const FOOTER_MARKER: &str = "dekopon-footer:";
+const SLACK_TS_PATTERN: &str = r"^[1-9][0-9]{9}\.[0-9]{6}$";
 
 const CHAT_HELP: &str = "\
-  chat slack get last N           up to the N newest reachable messages (1-100) of this Slack thread
-  chat slack import TS FILE_ID    import a file attached to a message in this thread
-  chat discord get last N         up to the N newest messages (1-100) of this Discord conversation
+  chat slack get last N            up to the N newest reachable messages (1-100) of this Slack thread
+  chat slack threads [--since TS]  this Slack conversation's threads, newest activity first
+  chat slack get thread TS last N  up to the N newest reachable messages (1-100) of thread TS here
+  chat slack import TS FILE_ID     import a file attached to a message in this thread
+  chat discord get last N          up to the N newest messages (1-100) of this Discord conversation
 In a one-to-one direct message you need no mention and no `follow`.";
 
 #[derive(Parser)]
@@ -35,7 +41,7 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Platform {
-    /// Read this Slack thread or import its files
+    /// Read this Slack conversation's threads, or import a file from this thread
     Slack {
         #[command(subcommand)]
         action: SlackAction,
@@ -49,13 +55,31 @@ enum Platform {
 
 #[derive(Subcommand)]
 enum SlackAction {
-    /// Read recent messages
+    /// Read recent messages of this thread or of another thread in this conversation
     Get {
         #[command(subcommand)]
-        selection: Selection,
+        selection: SlackSelection,
+    },
+    /// List this conversation's threads, newest activity first
+    Threads {
+        /// Only threads with activity after this Slack timestamp
+        #[arg(long, value_name = "TS")]
+        since: Option<String>,
     },
     /// Import a file attached to a message in the current Slack thread.
     Import { message_ts: String, file_id: String },
+}
+
+#[derive(Subcommand)]
+enum SlackSelection {
+    /// Up to the COUNT newest reachable messages, 1-100
+    Last { count: u8 },
+    /// Another thread of this conversation, named by its root timestamp
+    Thread {
+        ts: String,
+        #[command(subcommand)]
+        selection: Selection,
+    },
 }
 
 #[derive(Subcommand)]
@@ -80,16 +104,52 @@ impl Provider for Chat {
     const COMMAND_WORDS: &'static [&'static str] = &["chat"];
     const DESCRIPTION: &'static str = "Read text from an attested chat conversation";
     type Args = Args;
-    type Capabilities = (SlackHistory, DiscordHistory, SlackAssetImport);
+    type Capabilities = (SlackHistory, DiscordHistory, SlackAssetImport, SlackThreads);
 
     fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
-        let (count, discord) = match args.platform {
+        match args.platform {
             Platform::Slack {
                 action:
                     SlackAction::Get {
-                        selection: Selection::Last { count },
+                        selection: SlackSelection::Last { count },
                     },
-            } => (count, false),
+            } => Ok(Proposal::to::<SlackHistory>(HistoryInput {
+                count: proposed_count(count)?,
+            })),
+            Platform::Slack {
+                action:
+                    SlackAction::Get {
+                        selection:
+                            SlackSelection::Thread {
+                                ts,
+                                selection: Selection::Last { count },
+                            },
+                    },
+            } => {
+                let count = proposed_count(count)?;
+                if !canonical_ts(&ts) {
+                    return Err(Usage::new(
+                        "chat slack get thread: TS must be a Slack timestamp like 1760000000.000100",
+                    ));
+                }
+                Ok(Proposal::to::<SlackThreads>(ThreadsInput {
+                    since: None,
+                    thread: Some(ThreadRead { ts, count }),
+                }))
+            }
+            Platform::Slack {
+                action: SlackAction::Threads { since },
+            } => {
+                if since.as_deref().is_some_and(|since| !canonical_ts(since)) {
+                    return Err(Usage::new(
+                        "chat slack threads: --since must be a Slack timestamp like 1760000000.000100",
+                    ));
+                }
+                Ok(Proposal::to::<SlackThreads>(ThreadsInput {
+                    since,
+                    thread: None,
+                }))
+            }
             Platform::Slack {
                 action:
                     SlackAction::Import {
@@ -104,23 +164,25 @@ impl Provider for Chat {
                 if stdin_piped || !input.valid() {
                     return Err(Usage::new("provide a Slack message timestamp and file ID"));
                 }
-                return Ok(Proposal::to::<SlackAssetImport>(input));
+                Ok(Proposal::to::<SlackAssetImport>(input))
             }
             Platform::Discord {
                 action:
                     Action::Get {
                         selection: Selection::Last { count },
                     },
-            } => (count, true),
-        };
-        if count == 0 || count > MAX_COUNT {
-            return Err(Usage::new("chat get last: N must be 1..100"));
+            } => Ok(Proposal::to::<DiscordHistory>(HistoryInput {
+                count: proposed_count(count)?,
+            })),
         }
-        if discord {
-            Ok(Proposal::to::<DiscordHistory>(HistoryInput { count }))
-        } else {
-            Ok(Proposal::to::<SlackHistory>(HistoryInput { count }))
-        }
+    }
+}
+
+fn proposed_count(count: u8) -> Result<u8, Usage> {
+    if count == 0 || count > MAX_COUNT {
+        Err(Usage::new("chat get last: N must be 1..100"))
+    } else {
+        Ok(count)
     }
 }
 
@@ -209,6 +271,8 @@ mod export {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum HistoryError {
     InvalidCount,
+    InvalidThread,
+    MixedSelection,
     Transport,
     TooLarge,
     Permission,
@@ -222,6 +286,8 @@ impl fmt::Display for HistoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidCount => "N must be 1..100",
+            Self::InvalidThread => "TS must be a Slack timestamp like 1760000000.000100",
+            Self::MixedSelection => "list threads with since, or read one thread, not both",
             Self::Transport => "history request failed",
             Self::TooLarge => "history response too large; ask for fewer messages",
             Self::Permission => "history permission denied",
@@ -236,7 +302,7 @@ impl fmt::Display for HistoryError {
 impl Failure for HistoryError {
     fn code(&self) -> Code {
         match self {
-            Self::InvalidCount => Code::INVALID_INPUT,
+            Self::InvalidCount | Self::InvalidThread | Self::MixedSelection => Code::INVALID_INPUT,
             Self::Transport => Code::new("http-failed"),
             Self::TooLarge => Code::new("response-too-large"),
             Self::Permission => Code::new("permission-denied"),
@@ -264,15 +330,90 @@ impl Capability for SlackHistory {
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = HistoryInput;
-    type Needs = Http;
+    type Needs = (Settings<ChatSettings>, Http);
     type Error = HistoryError;
 
-    fn run(input: Self::Input, http: Self::Needs, out: &mut Stdout) -> Result<(), Self::Error> {
-        let result = read_slack(input.count, &SLACK, &mut |request| http.send(request))?;
-        serde_json::to_writer(&mut *out, &result).map_err(|_| HistoryError::InvalidResponse)?;
-        out.write_all(b"\n")
-            .map_err(|_| HistoryError::InvalidResponse)
+    fn run(
+        input: Self::Input,
+        (settings, http): Self::Needs,
+        out: &mut Stdout,
+    ) -> Result<(), Self::Error> {
+        let base = settings.into_inner().slack_base_url;
+        let result = read_slack(input.count, None, &base, &mut |request| http.send(request))?;
+        write_json(&result, out)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatSettings {
+    #[serde(default = "slack_origin")]
+    slack_base_url: Base,
+}
+
+fn slack_origin() -> Base {
+    SLACK
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadsInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = SLACK_TS_PATTERN))]
+    since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<ThreadRead>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadRead {
+    #[schemars(regex(pattern = SLACK_TS_PATTERN))]
+    ts: String,
+    #[schemars(range(min = 1, max = 100))]
+    count: u8,
+}
+
+pub struct SlackThreads;
+
+impl Capability for SlackThreads {
+    type Provider = Chat;
+    const NAME: &'static str = "slack.threads.read";
+    const DESCRIPTION: &'static str = "List the attested Slack conversation's threads by latest activity, or read one of them by root timestamp";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = ThreadsInput;
+    type Needs = (Settings<ChatSettings>, Http);
+    type Error = HistoryError;
+
+    fn run(
+        input: Self::Input,
+        (settings, http): Self::Needs,
+        out: &mut Stdout,
+    ) -> Result<(), Self::Error> {
+        let base = settings.into_inner().slack_base_url;
+        let send = &mut |request| http.send(request);
+        match input {
+            ThreadsInput {
+                since,
+                thread: None,
+            } => write_json(&list_slack_threads(since.as_deref(), &base, send)?, out),
+            ThreadsInput {
+                since: None,
+                thread: Some(ThreadRead { ts, count }),
+            } => write_json(&read_slack(count, Some(&ts), &base, send)?, out),
+            ThreadsInput {
+                since: Some(_),
+                thread: Some(_),
+            } => Err(HistoryError::MixedSelection),
+        }
+    }
+}
+
+fn write_json(value: &impl Serialize, out: &mut Stdout) -> Result<(), HistoryError> {
+    serde_json::to_writer(&mut *out, value).map_err(|_| HistoryError::InvalidResponse)?;
+    out.write_all(b"\n")
+        .map_err(|_| HistoryError::InvalidResponse)
 }
 
 pub struct DiscordHistory;
@@ -289,10 +430,10 @@ impl Capability for DiscordHistory {
     type Error = HistoryError;
 
     fn run(input: Self::Input, http: Self::Needs, out: &mut Stdout) -> Result<(), Self::Error> {
-        let result = read_discord(input.count, &DISCORD, &mut |request| http.send(request))?;
-        serde_json::to_writer(&mut *out, &result).map_err(|_| HistoryError::InvalidResponse)?;
-        out.write_all(b"\n")
-            .map_err(|_| HistoryError::InvalidResponse)
+        write_json(
+            &read_discord(input.count, &DISCORD, &mut |request| http.send(request))?,
+            out,
+        )
     }
 }
 
@@ -318,6 +459,33 @@ struct Asset {
     mime: String,
     size: Option<u64>,
     available: bool,
+}
+
+#[derive(Serialize)]
+struct Threads {
+    threads: Vec<ThreadSummary>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct ThreadSummary {
+    ts: String,
+    replies: u64,
+    latest_reply: Option<String>,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct SlackRoot {
+    ts: String,
+    #[serde(default)]
+    thread_ts: Option<String>,
+    #[serde(default)]
+    reply_count: u64,
+    #[serde(default)]
+    latest_reply: Option<String>,
+    #[serde(default)]
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -507,11 +675,167 @@ fn timestamp(ts: &str) -> Option<(u64, u64)> {
     ))
 }
 
+fn canonical_ts(ts: &str) -> bool {
+    ts.split_once('.').is_some_and(|(seconds, fraction)| {
+        seconds.len() == 10
+            && fraction.len() == 6
+            && !seconds.starts_with('0')
+            && seconds.bytes().all(|b| b.is_ascii_digit())
+            && fraction.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn push_cursor(uri: &mut String, cursor: &str) -> Result<(), HistoryError> {
+    use std::fmt::Write as _;
+    uri.push_str("&cursor=");
+    for byte in cursor.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_~.".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").map_err(|_| HistoryError::InvalidResponse)?;
+        }
+    }
+    Ok(())
+}
+
+fn slack_page(
+    uri: String,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Response, HistoryError> {
+    let request = Request::new("GET", uri).map_err(|_| HistoryError::InvalidResponse)?;
+    let response = send(request).map_err(history_http_error)?;
+    match response.status {
+        200..=299 => Ok(response),
+        401 | 403 => Err(HistoryError::Permission),
+        429 => Err(HistoryError::Throttled),
+        404 | 410 => Err(HistoryError::Unavailable),
+        _ => Err(HistoryError::FailedPage),
+    }
+}
+
+fn slack_failure(error: Option<&str>) -> HistoryError {
+    match error {
+        Some("ratelimited") => HistoryError::Throttled,
+        Some(
+            "missing_scope" | "not_authed" | "not_in_channel" | "access_denied" | "invalid_auth"
+            | "token_revoked" | "account_inactive",
+        ) => HistoryError::Permission,
+        Some("channel_not_found" | "thread_not_found") => HistoryError::Unavailable,
+        _ => HistoryError::FailedPage,
+    }
+}
+
+fn next_cursor(metadata: Option<Metadata>, length: usize) -> Result<String, HistoryError> {
+    let next = metadata.map(|m| m.next_cursor).unwrap_or_default();
+    if length == 0
+        || next.is_empty()
+        || next.len() > 256
+        || !next.is_ascii()
+        || next.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(HistoryError::InvalidResponse);
+    }
+    Ok(next)
+}
+
+fn list_slack_threads(
+    since: Option<&str>,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Threads, HistoryError> {
+    let since = match since {
+        Some(since) if canonical_ts(since) => timestamp(since),
+        Some(_) => return Err(HistoryError::InvalidThread),
+        None => None,
+    };
+    let mut threads = Vec::<((u64, u64), (u64, u64), ThreadSummary)>::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = None::<String>;
+    let mut truncated = false;
+    for page_number in 0..THREAD_PAGES {
+        let mut uri = base
+            .join(&format!("/api/conversations.history?limit={THREAD_PAGE}"))
+            .map_err(|_| HistoryError::InvalidResponse)?;
+        if let Some(ref cursor) = cursor {
+            push_cursor(&mut uri, cursor)?;
+        }
+        let response = slack_page(uri, send)?;
+        let page: Page =
+            serde_json::from_slice(&response.body).map_err(|_| HistoryError::InvalidResponse)?;
+        let roots = page
+            .messages
+            .map(|messages| {
+                messages
+                    .into_iter()
+                    .map(|raw| {
+                        serde_json::from_str::<SlackRoot>(raw.get())
+                            .map_err(|_| HistoryError::InvalidResponse)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        if !page.ok {
+            return Err(slack_failure(page.error.as_deref()));
+        }
+        let roots = roots.ok_or(HistoryError::InvalidResponse)?;
+        let length = roots.len();
+        for root in roots {
+            let Some(started) = timestamp(&root.ts) else {
+                return Err(HistoryError::InvalidResponse);
+            };
+            if root
+                .thread_ts
+                .as_deref()
+                .is_some_and(|thread| thread != root.ts)
+                || seen.contains(&started)
+            {
+                continue;
+            }
+            let latest_reply = root.latest_reply.filter(|_| root.reply_count > 0);
+            let activity = match latest_reply.as_deref() {
+                Some(latest) => timestamp(latest).ok_or(HistoryError::InvalidResponse)?,
+                None => started,
+            };
+            if since.is_some_and(|since| activity <= since) {
+                continue;
+            }
+            seen.insert(started);
+            threads.push((
+                activity,
+                started,
+                ThreadSummary {
+                    ts: bounded(&root.ts, 64),
+                    replies: root.reply_count,
+                    latest_reply: latest_reply.map(|latest| bounded(&latest, 64)),
+                    text: bounded(&root.text, ROOT_TEXT),
+                },
+            ));
+        }
+        if !page.has_more {
+            break;
+        }
+        if page_number + 1 == THREAD_PAGES {
+            truncated = true;
+            break;
+        }
+        cursor = Some(next_cursor(page.response_metadata, length)?);
+    }
+    threads.sort_by(|(a, a_root, _), (b, b_root, _)| (b, b_root).cmp(&(a, a_root)));
+    Ok(Threads {
+        threads: threads.into_iter().map(|(_, _, summary)| summary).collect(),
+        truncated,
+    })
+}
+
 fn read_slack(
     count: u8,
+    thread: Option<&str>,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<History, HistoryError> {
+    if thread.is_some_and(|thread| !canonical_ts(thread)) {
+        return Err(HistoryError::InvalidThread);
+    }
     if count == 0 || count > MAX_COUNT {
         return Err(HistoryError::InvalidCount);
     }
@@ -522,29 +846,17 @@ fn read_slack(
     let mut marked = false;
     let page_limit = (usize::from(count) * 4).clamp(20, 200);
     for page_number in 0..2 {
+        let query = match thread {
+            Some(thread) => format!("ts={thread}&limit={page_limit}"),
+            None => format!("limit={page_limit}"),
+        };
         let mut uri = base
-            .join(&format!("/api/conversations.replies?limit={page_limit}"))
+            .join(&format!("/api/conversations.replies?{query}"))
             .map_err(|_| HistoryError::InvalidResponse)?;
         if let Some(ref cursor) = cursor {
-            uri.push_str("&cursor=");
-            for byte in cursor.bytes() {
-                if byte.is_ascii_alphanumeric() || b"-_~.".contains(&byte) {
-                    uri.push(char::from(byte));
-                } else {
-                    use std::fmt::Write as _;
-                    write!(uri, "%{byte:02X}").map_err(|_| HistoryError::InvalidResponse)?;
-                }
-            }
+            push_cursor(&mut uri, cursor)?;
         }
-        let request = Request::new("GET", uri).map_err(|_| HistoryError::InvalidResponse)?;
-        let response = send(request).map_err(history_http_error)?;
-        match response.status {
-            200..=299 => (),
-            401 | 403 => return Err(HistoryError::Permission),
-            429 => return Err(HistoryError::Throttled),
-            404 | 410 => return Err(HistoryError::Unavailable),
-            _ => return Err(HistoryError::FailedPage),
-        }
+        let response = slack_page(uri, send)?;
         let page: Page =
             serde_json::from_slice(&response.body).map_err(|_| HistoryError::InvalidResponse)?;
         let page_messages = page
@@ -561,15 +873,7 @@ fn read_slack(
             })
             .transpose()?;
         if !page.ok {
-            return Err(match page.error.as_deref() {
-                Some("ratelimited") => HistoryError::Throttled,
-                Some(
-                    "missing_scope" | "not_authed" | "not_in_channel" | "access_denied"
-                    | "invalid_auth" | "token_revoked" | "account_inactive",
-                ) => HistoryError::Permission,
-                Some("channel_not_found" | "thread_not_found") => HistoryError::Unavailable,
-                _ => HistoryError::FailedPage,
-            });
+            return Err(slack_failure(page.error.as_deref()));
         }
         let page_messages = page_messages.ok_or(HistoryError::InvalidResponse)?;
         let length = page_messages.len();
@@ -621,19 +925,7 @@ fn read_slack(
         if page_number == 1 {
             break;
         }
-        let next = page
-            .response_metadata
-            .map(|m| m.next_cursor)
-            .unwrap_or_default();
-        if length == 0
-            || next.is_empty()
-            || next.len() > 256
-            || !next.is_ascii()
-            || next.bytes().any(|b| b.is_ascii_control())
-        {
-            return Err(HistoryError::InvalidResponse);
-        }
-        cursor = Some(next);
+        cursor = Some(next_cursor(page.response_metadata, length)?);
     }
     let mut messages: Vec<_> = messages.into_iter().zip(candidates).collect();
     messages.sort_by_key(|(message, _)| timestamp(&message.time));
@@ -758,7 +1050,7 @@ mod tests {
     fn native_slack_page_size_scales_with_count_on_both_requests() {
         for (count, limit) in [(5, 20), (10, 40), (50, 200)] {
             let mut calls = Vec::new();
-            let result = read_slack(count, &SLACK, &mut |request| {
+            let result = read_slack(count, None, &SLACK, &mut |request| {
                 calls.push(request.uri);
                 if calls.len() == 1 {
                     response(200, json!({"ok":true,"has_more":true,"response_metadata":{"next_cursor":"next"},"messages":[
@@ -787,7 +1079,7 @@ mod tests {
     #[test]
     fn native_slack_smaller_count_recovers_after_host_byte_limit() {
         let mut limits = Vec::new();
-        let exceeded = read_slack(50, &SLACK, &mut |request| {
+        let exceeded = read_slack(50, None, &SLACK, &mut |request| {
             limits.push(request.uri);
             Err(HttpError {
                 code: HttpErrorCode::ResponseTooLarge,
@@ -795,7 +1087,7 @@ mod tests {
             })
         });
         assert!(matches!(exceeded, Err(HistoryError::TooLarge)));
-        let recovered = read_slack(5, &SLACK, &mut |request| {
+        let recovered = read_slack(5, None, &SLACK, &mut |request| {
             limits.push(request.uri);
             if request_limit(&limits[1]) <= 20 {
                 response(
@@ -831,7 +1123,7 @@ mod tests {
     #[test]
     fn native_slack_repeated_root_keeps_latest_seen_messages() {
         let mut calls = Vec::new();
-        let result = read_slack(2, &SLACK, &mut |request| {
+        let result = read_slack(2, None, &SLACK, &mut |request| {
             calls.push(request.uri);
             if calls.len() == 1 {
                 response(200, json!({"ok":true,"has_more":true,"response_metadata":{"next_cursor":"next"},"messages":[
@@ -867,7 +1159,7 @@ mod tests {
     #[test]
     fn native_slack_repeated_root_does_not_reject_a_full_second_page() {
         let mut calls = 0;
-        let result = read_slack(1, &SLACK, &mut |_| {
+        let result = read_slack(1, None, &SLACK, &mut |_| {
             calls += 1;
             if calls == 1 {
                 response(200, json!({"ok":true,"has_more":true,"response_metadata":{"next_cursor":"next"},"messages":[
@@ -887,7 +1179,7 @@ mod tests {
     #[test]
     fn native_slack_pages_sort_and_keep_descriptive_assets() {
         let mut calls = Vec::new();
-        let result = read_slack(3, &SLACK, &mut |request| {
+        let result = read_slack(3, None, &SLACK, &mut |request| {
             calls.push(request.uri);
             if calls.len() == 1 {
                 response(200, json!({"ok":true,"has_more":true,"response_metadata":{"next_cursor":"abc=12"},"messages":[
@@ -923,7 +1215,7 @@ mod tests {
 
     #[test]
     fn native_empty_is_success_but_permission_throttle_and_failed_second_page_are_errors() {
-        let empty = read_slack(1, &SLACK, &mut |_| {
+        let empty = read_slack(1, None, &SLACK, &mut |_| {
             response(200, json!({"ok":true,"messages":[]}))
         })
         .expect("empty");
@@ -964,11 +1256,11 @@ mod tests {
             ),
         ] {
             assert!(
-                matches!(read_slack(1, &SLACK, &mut |_| response(status, body.clone())), Err(e) if e == expected)
+                matches!(read_slack(1, None, &SLACK, &mut |_| response(status, body.clone())), Err(e) if e == expected)
             );
         }
         let mut calls = 0;
-        let result = read_slack(2, &SLACK, &mut |_| {
+        let result = read_slack(2, None, &SLACK, &mut |_| {
             calls += 1;
             if calls == 1 {
                 response(
@@ -986,7 +1278,7 @@ mod tests {
     #[test]
     fn native_slack_accepts_page_above_former_guest_byte_limit() {
         let long_text = "a".repeat(70 * 1024);
-        let result = read_slack(1, &SLACK, &mut |_| {
+        let result = read_slack(1, None, &SLACK, &mut |_| {
             response(
                 200,
                 json!({"ok":true,"messages":[
@@ -1010,7 +1302,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    read_slack(1, &SLACK, &mut |_| response(200, page.clone())),
+                    read_slack(1, None, &SLACK, &mut |_| response(200, page.clone())),
                     Err(HistoryError::InvalidResponse)
                 ),
                 "{page}"
@@ -1022,7 +1314,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    read_slack(1, &SLACK, &mut |_| response(200, page.clone())),
+                    read_slack(1, None, &SLACK, &mut |_| response(200, page.clone())),
                     Err(HistoryError::Throttled)
                 ),
                 "{page}"
@@ -1032,7 +1324,7 @@ mod tests {
 
     #[test]
     fn native_missing_messages_cannot_masquerade_as_empty_history() {
-        let result = read_slack(1, &SLACK, &mut |_| response(200, json!({"ok":true})));
+        let result = read_slack(1, None, &SLACK, &mut |_| response(200, json!({"ok":true})));
         assert!(matches!(result, Err(HistoryError::InvalidResponse)));
     }
 
@@ -1122,7 +1414,7 @@ mod tests {
         );
         assert!(HistoryError::TooLarge.to_string().contains("ask for fewer"));
         assert!(matches!(
-            read_slack(1, &SLACK, &mut |_| Err(oversized.clone())),
+            read_slack(1, None, &SLACK, &mut |_| Err(oversized.clone())),
             Err(HistoryError::TooLarge)
         ));
         let page: Vec<_> = (150..=200)
@@ -1192,7 +1484,7 @@ mod tests {
             })
             .collect();
         let mut calls = Vec::new();
-        let result = read_slack(100, &SLACK, &mut |request| {
+        let result = read_slack(100, None, &SLACK, &mut |request| {
             calls.push(request.uri.clone());
             if request.uri == AUTH_TEST {
                 auth.clone()
@@ -1393,7 +1685,7 @@ mod tests {
             }
             let body = format!(r#"{{"ok":true,"messages":[{page}]}}"#);
             let mut sent = Vec::new();
-            let result = read_slack(5, &SLACK, &mut |request| {
+            let result = read_slack(5, None, &SLACK, &mut |request| {
                 sent.push(request.uri.clone());
                 if request.uri == AUTH_TEST {
                     return response(200, identity());
@@ -1457,7 +1749,7 @@ mod tests {
     #[test]
     fn native_slack_marked_footer_outside_the_window_still_sends_one_auth_test() {
         let mut calls = Vec::new();
-        let result = read_slack(1, &SLACK, &mut |request| {
+        let result = read_slack(1, None, &SLACK, &mut |request| {
             calls.push(request.uri.clone());
             if request.uri == AUTH_TEST {
                 return response(200, identity());
@@ -1489,7 +1781,7 @@ mod tests {
             r#"{{"ok":true,"messages":[{{"ts":"1760000000.000001","user":"{BOT}","upload":{deep},"files":[{{"id":"F1"}}],"text":"Synthetic answer. {FOOTER}","blocks":{deep}}},{{"ts":"1760000000.000002","user":"{BOT}","upload":true,"files":[{{"id":"F2"}}],"text":"nested","blocks":[{deep},{{"type":"context","elements":{deep}}}]}}]}}"#
         );
         let mut calls = Vec::new();
-        let result = read_slack(5, &SLACK, &mut |request| {
+        let result = read_slack(5, None, &SLACK, &mut |request| {
             calls.push(request.uri.clone());
             Ok(Response {
                 status: 200,
@@ -1515,7 +1807,7 @@ mod tests {
     #[test]
     fn native_slack_marked_upload_on_second_page_sends_one_auth_test_after_both_pages() {
         let mut calls = Vec::new();
-        let result = read_slack(2, &SLACK, &mut |request| {
+        let result = read_slack(2, None, &SLACK, &mut |request| {
             calls.push(request.uri.clone());
             if request.uri == AUTH_TEST {
                 return response(200, identity());
@@ -1568,5 +1860,433 @@ mod tests {
             assert_eq!(result.messages[0].text, answered);
             assert_eq!(result.messages[0].assets.len(), 1);
         }
+    }
+
+    const HISTORY: &str = "https://slack.com/api/conversations.history?limit=100";
+
+    fn root(ts: &str, replies: u64, latest: Option<&str>, text: &str) -> serde_json::Value {
+        let mut message = json!({"type":"message","ts":ts,"user":"U1","text":text});
+        if replies > 0 {
+            message["thread_ts"] = json!(ts);
+            message["reply_count"] = json!(replies);
+            message["latest_reply"] = json!(latest);
+        }
+        message
+    }
+
+    #[test]
+    fn native_slack_threads_since_compares_latest_reply_not_the_root_ts() {
+        let page = json!({"ok":true,"has_more":false,"messages":[
+            root("1760000300.000000", 0, None, "new root, no replies"),
+            {"ts":"1760000250.000000","thread_ts":"1760000100.000000","subtype":"thread_broadcast","text":"broadcast"},
+            root("1760000200.000000", 2, Some("1760000210.000000"), "quiet thread"),
+            root("1760000100.000000", 4, Some("1760000400.000000"), "old root, new reply"),
+            root("1760000050.000000", 0, None, "old root, no replies"),
+        ]});
+        let mut calls = Vec::new();
+        let listed = list_slack_threads(Some("1760000220.000000"), &SLACK, &mut |request| {
+            calls.push(request.uri);
+            response(200, page.clone())
+        })
+        .expect("listing");
+        assert_eq!(calls, [HISTORY]);
+        assert_eq!(
+            serde_json::to_value(&listed).expect("output"),
+            json!({"threads":[
+                {"ts":"1760000100.000000","replies":4,"latest_reply":"1760000400.000000","text":"old root, new reply"},
+                {"ts":"1760000300.000000","replies":0,"latest_reply":null,"text":"new root, no replies"},
+            ],"truncated":false})
+        );
+        let all = list_slack_threads(None, &SLACK, &mut |_| response(200, page.clone()))
+            .expect("listing");
+        assert_eq!(
+            all.threads
+                .iter()
+                .map(|t| t.ts.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "1760000100.000000",
+                "1760000300.000000",
+                "1760000200.000000",
+                "1760000050.000000"
+            ]
+        );
+    }
+
+    #[test]
+    fn native_slack_threads_list_a_root_repeated_across_pages_once() {
+        let mut calls = 0;
+        let listed = list_slack_threads(None, &SLACK, &mut |_| {
+            calls += 1;
+            response(
+                200,
+                json!({"ok":true,"has_more":calls == 1,
+                "response_metadata":{"next_cursor":"next"},
+                "messages":[root("1760000000.000002", 0, None, "repeated"),
+                    root(&format!("1760000000.00000{}", calls + 2), 0, None, "fresh")]}),
+            )
+        })
+        .expect("listing");
+        assert_eq!(
+            listed
+                .threads
+                .iter()
+                .map(|t| t.ts.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "1760000000.000004",
+                "1760000000.000003",
+                "1760000000.000002"
+            ]
+        );
+    }
+
+    #[test]
+    fn native_slack_threads_keep_a_repeated_root_whose_later_copy_qualifies_for_since() {
+        let mut calls = 0;
+        let listed = list_slack_threads(Some("1760000220.000000"), &SLACK, &mut |_| {
+            calls += 1;
+            let latest = if calls == 1 {
+                "1760000210.000000"
+            } else {
+                "1760000400.000000"
+            };
+            response(
+                200,
+                json!({"ok":true,"has_more":calls == 1,
+                "response_metadata":{"next_cursor":"next"},
+                "messages":[root("1760000100.000000", 3, Some(latest), "moving thread")]}),
+            )
+        })
+        .expect("listing");
+        assert_eq!(calls, 2);
+        assert_eq!(
+            serde_json::to_value(&listed.threads).expect("output"),
+            json!([{"ts":"1760000100.000000","replies":3,
+                "latest_reply":"1760000400.000000","text":"moving thread"}])
+        );
+    }
+
+    #[test]
+    fn native_slack_threads_bound_the_root_text() {
+        let long = "a".repeat(ROOT_TEXT * 2);
+        let listed = list_slack_threads(None, &SLACK, &mut |_| {
+            response(
+                200,
+                json!({"ok":true,"messages":[root("1760000000.000001", 0, None, &long)]}),
+            )
+        })
+        .expect("listing");
+        assert_eq!(listed.threads[0].text.chars().count(), ROOT_TEXT);
+    }
+
+    #[test]
+    fn native_slack_threads_set_truncated_when_the_request_budget_runs_out() {
+        let mut calls = Vec::new();
+        let listed = list_slack_threads(None, &SLACK, &mut |request| {
+            calls.push(request.uri);
+            let n = calls.len() as u64;
+            response(
+                200,
+                json!({"ok":true,"has_more":true,
+                "response_metadata":{"next_cursor":format!("page={n}")},
+                "messages":[root(&format!("17600000{:02}.000000", 10 - n), 0, None, "r")]}),
+            )
+        })
+        .expect("listing");
+        assert_eq!(
+            calls,
+            [
+                HISTORY.to_owned(),
+                format!("{HISTORY}&cursor=page%3D1"),
+                format!("{HISTORY}&cursor=page%3D2"),
+            ]
+        );
+        assert_eq!(calls.len(), THREAD_PAGES);
+        assert!(listed.truncated);
+        assert_eq!(listed.threads.len(), 3);
+        let mut calls = 0;
+        let complete = list_slack_threads(None, &SLACK, &mut |_| {
+            calls += 1;
+            response(
+                200,
+                json!({"ok":true,"has_more":calls < 3,
+                "response_metadata":{"next_cursor":"next"},
+                "messages":[root(&format!("17600000{calls:02}.000000"), 0, None, "r")]}),
+            )
+        })
+        .expect("listing");
+        assert!(!complete.truncated);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn native_slack_threads_report_errors_and_malformed_pages() {
+        for (status, body, expected) in [
+            (403, json!({}), HistoryError::Permission),
+            (
+                200,
+                json!({"ok":false,"error":"missing_scope"}),
+                HistoryError::Permission,
+            ),
+            (
+                200,
+                json!({"ok":false,"error":"channel_not_found"}),
+                HistoryError::Unavailable,
+            ),
+            (200, json!({"ok":true}), HistoryError::InvalidResponse),
+            (
+                200,
+                json!({"ok":true,"messages":[{"ts":"1760000000"}]}),
+                HistoryError::InvalidResponse,
+            ),
+            (
+                200,
+                json!({"ok":true,"messages":[root("1760000000.000001", 1, Some("soon"), "r")]}),
+                HistoryError::InvalidResponse,
+            ),
+            (
+                200,
+                json!({"ok":true,"has_more":true,"messages":[root("1760000000.000001", 0, None, "r")]}),
+                HistoryError::InvalidResponse,
+            ),
+        ] {
+            assert!(
+                matches!(list_slack_threads(None, &SLACK, &mut |_| response(status, body.clone())), Err(e) if e == expected),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_slack_non_canonical_thread_ts_is_refused_before_any_request() {
+        for ts in [
+            "1760000000.1",
+            "1760000000.00000",
+            "1760000000.0000001",
+            "0760000000.000001",
+            "176000000.000001",
+            "1760000000",
+            "1760000000.00000a",
+            "+760000000.000001",
+            "C0123456789",
+            "",
+        ] {
+            let mut calls = 0;
+            assert!(matches!(
+                read_slack(1, Some(ts), &SLACK, &mut |_| {
+                    calls += 1;
+                    response(200, json!({"ok":true,"messages":[]}))
+                }),
+                Err(HistoryError::InvalidThread)
+            ));
+            assert!(matches!(
+                list_slack_threads(Some(ts), &SLACK, &mut |_| {
+                    calls += 1;
+                    response(200, json!({"ok":true,"messages":[]}))
+                }),
+                Err(HistoryError::InvalidThread)
+            ));
+            assert_eq!(calls, 0, "{ts}");
+            for argv in [
+                vec!["slack", "get", "thread", ts, "last", "1"],
+                vec!["slack", "threads", "--since", ts],
+            ] {
+                let argv = argv.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                assert!(
+                    !matches!(
+                        dekopon_provider_sdk::provider::command::<Chat>(&argv, false),
+                        dekopon_provider_sdk::CommandRunOutcome::Proposed { .. }
+                    ),
+                    "{argv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_slack_thread_commands_propose_threads_read_without_a_channel() {
+        use dekopon_provider_sdk::{CommandRunOutcome, provider};
+        for (argv, expected) in [
+            (
+                &["slack", "get", "thread", "1760000000.000100", "last", "5"][..],
+                json!({"thread":{"ts":"1760000000.000100","count":5}}),
+            ),
+            (&["slack", "threads"][..], json!({})),
+            (
+                &["slack", "threads", "--since", "1760000000.000100"][..],
+                json!({"since":"1760000000.000100"}),
+            ),
+        ] {
+            let argv = argv
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>();
+            let CommandRunOutcome::Proposed {
+                capability,
+                input,
+                secret_use,
+            } = provider::command::<Chat>(&argv, false)
+            else {
+                panic!("{argv:?} proposes");
+            };
+            assert_eq!(capability.as_str(), "chat.slack.threads.read");
+            assert_eq!(input, expected);
+            assert!(secret_use.is_none());
+        }
+        for argv in [
+            &["slack", "get", "thread", "1760000000.000100", "last", "0"][..],
+            &["slack", "get", "thread", "1760000000.000100", "last", "101"][..],
+            &[
+                "slack",
+                "get",
+                "thread",
+                "1760000000.000100",
+                "last",
+                "1",
+                "--channel",
+                "C1",
+            ][..],
+            &["slack", "threads", "--channel", "C1"][..],
+            &["slack", "threads", "C1"][..],
+        ] {
+            let argv = argv
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>();
+            assert!(!matches!(
+                provider::command::<Chat>(&argv, false),
+                CommandRunOutcome::Proposed { .. }
+            ));
+        }
+        for input in [
+            json!({"thread":{"ts":"1760000000.000100","count":1,"channel":"C1"}}),
+            json!({"channel":"C1"}),
+            json!({"since":"1760000000.000100","channel":"C1"}),
+        ] {
+            assert!(
+                serde_json::from_value::<ThreadsInput>(input.clone()).is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_slack_get_thread_pages_and_trims_like_get_last() {
+        let mut calls = Vec::new();
+        let result = read_slack(2, Some("1760000000.000001"), &SLACK, &mut |request| {
+            calls.push(request.uri);
+            if calls.len() == 1 {
+                response(200, json!({"ok":true,"has_more":true,"response_metadata":{"next_cursor":"a=b"},"messages":[
+                    {"ts":"1760000000.000001","user":"root","text":"root"},
+                    {"ts":"1760000000.000002","user":"U2","text":"older"}
+                ]}))
+            } else {
+                response(200, json!({"ok":true,"has_more":true,"messages":[
+                    {"ts":"1760000000.000001","user":"root","text":"root"},
+                    {"ts":"1760000000.000003","user":"U3","text":"newer"},
+                    {"ts":"1760000000.000004","user":"U4","text":"newest"}
+                ]}))
+            }
+        })
+        .expect("two pages");
+        assert_eq!(
+            calls,
+            [
+                "https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=20",
+                "https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=20&cursor=a%3Db",
+            ]
+        );
+        assert_eq!(
+            result
+                .messages
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>(),
+            ["newer", "newest"]
+        );
+        assert!(result.truncated);
+        let mut limits = Vec::new();
+        read_slack(50, Some("1760000000.000001"), &SLACK, &mut |request| {
+            limits.push(request.uri);
+            response(200, json!({"ok":true,"messages":[]}))
+        })
+        .expect("empty thread");
+        assert_eq!(
+            limits,
+            ["https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=200"]
+        );
+        assert!(matches!(
+            read_slack(1, Some("1760000000.000001"), &SLACK, &mut |_| {
+                response(200, json!({"ok":false,"error":"thread_not_found"}))
+            }),
+            Err(HistoryError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn native_slack_get_thread_strips_the_bots_footer_from_the_other_thread() {
+        let mut calls = Vec::new();
+        let mut marked = reply(BOT, true, &format!("Synthetic answer. {FOOTER}"), marked());
+        marked["ts"] = json!("1760000000.000002");
+        let result = read_slack(5, Some("1760000000.000001"), &SLACK, &mut |request| {
+            calls.push(request.uri.clone());
+            if request.uri == AUTH_TEST {
+                response(200, identity())
+            } else {
+                response(200, json!({"ok":true,"messages":[marked.clone()]}))
+            }
+        })
+        .expect("other thread");
+        assert_eq!(
+            calls,
+            [
+                "https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=20",
+                AUTH_TEST,
+            ]
+        );
+        assert_eq!(result.messages[0].text, "Synthetic answer.");
+    }
+
+    #[test]
+    fn native_slack_ts_grammar_matches_dekopon_core_0_106_table_and_the_input_schemas() {
+        for ts in [
+            "1712345678.000100",
+            "1712345678.000101",
+            "1760000000.000001",
+            "9999999999.999999",
+        ] {
+            assert!(canonical_ts(ts), "{ts}");
+        }
+        for ts in [
+            "01712345678.000101",
+            "1712345678.1",
+            "171234567.000101",
+            "0712345678.000101",
+            "1712345678.0001000",
+            "1712345678.00010",
+            "1712345678",
+            "1712345678.",
+            ".000101",
+            "1712345678.00010a",
+            "+712345678.000101",
+            " 1712345678.000101",
+            "1712345678.000101 ",
+            "",
+        ] {
+            assert!(!canonical_ts(ts), "{ts}");
+        }
+        let manifest = dekopon_provider_sdk::provider::manifest::<Chat>().expect("manifest");
+        let threads = manifest
+            .capabilities
+            .iter()
+            .find(|capability| capability.id.as_str() == "chat.slack.threads.read")
+            .expect("threads capability");
+        let patterns = threads
+            .input_schema
+            .to_string()
+            .matches(&serde_json::to_string(SLACK_TS_PATTERN).expect("pattern"))
+            .count();
+        assert_eq!(patterns, 2, "{}", threads.input_schema);
     }
 }

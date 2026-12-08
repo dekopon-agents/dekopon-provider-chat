@@ -1,6 +1,6 @@
 # Guidance for coding agents
 
-The Chat provider exposes scoped history and Slack attachment import proposals. [README.md](README.md) describes its interface.
+The Chat provider exposes scoped history, Slack sibling-thread reads and Slack attachment import proposals. [README.md](README.md) describes its interface.
 
 ## Contract
 
@@ -10,8 +10,8 @@ The Chat provider exposes scoped history and Slack attachment import proposals. 
 
 ## Chat boundaries
 
-- Only broker-attested conversation slots select a channel/thread. No model-facing channel, thread, workspace or URL input; no generic HTTP passthrough or history fallback.
-- Slack history reads `conversations.replies` at the claimed thread and conditionally calls `auth.test` to identify bot footers. Discord reads the attested API channel. Each history capability has its own credential binding and GET request template. The component performs no external writes or file downloads.
+- Only broker-attested conversation slots select a channel. `get last` and `import` take no thread from the model. `get thread TS` takes one canonical Slack timestamp, and `chat.slack.threads.read`'s templates pin `channel` to the attested conversation, so it reads only threads of that conversation. No model-facing channel, workspace or URL input; no generic HTTP passthrough or history fallback.
+- Slack history reads `conversations.replies` at the claimed thread and conditionally calls `auth.test` to identify bot footers. Slack threads lists roots with `conversations.history` and reads one with `conversations.replies`, under its own capability. Discord reads the attested API channel. Each history capability has its own credential binding and GET request template. The component performs no external writes or file downloads.
 - The guest never sets `authorization`. The broker injects destination-bound credentials after request validation. Do not expose tokens, private response headers, URLs or platform error bodies in outputs.
 - History attachment entries are metadata only (`available:false`). A separate local import grant permits the Slack gateway to resolve an exact message and file ID in the current thread. The component validates the proposal and uses no HTTP for import. Bound messages, pages and output text. The broker bounds decoded response bytes. Report failed history pages as errors.
 

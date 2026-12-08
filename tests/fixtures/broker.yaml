@@ -9,6 +9,7 @@ agents:
   fixture-agent:
     secrets:
       drn:secret:chat/slack-history: drn:secret:chat/slack-history-agent
+      drn:secret:chat/slack-threads: drn:secret:chat/slack-threads-agent
       drn:secret:chat/discord-history: drn:secret:chat/discord-history-agent
 principals:
   test-user: { subjects: [drn:slack:user:tfixture:ufixture, drn:discord:user::123456789012345678] }
@@ -39,6 +40,29 @@ capabilities:
                 query:
                   pinned: {channel: conversation.id, ts: conversation.thread}
                   allowed: [limit, cursor]
+              - method: GET
+                path: /api/auth.test
+      chat.slack.threads.read:
+        defaultSecretUse: { drn: "drn:secret:chat/slack-threads", sink: httpBearer }
+        constraints:
+          timeoutMs: 10000
+          http:
+            allowedHosts: [slack.com]
+            allowedMethods: [GET]
+            maxRequests: 3
+            maxRequestBytes: 1024
+            maxResponseBytes: 524288
+            requestTemplates:
+              - method: GET
+                path: /api/conversations.history
+                query:
+                  pinned: {channel: conversation.id}
+                  allowed: [latest, limit, cursor]
+              - method: GET
+                path: /api/conversations.replies
+                query:
+                  pinned: {channel: conversation.id}
+                  allowed: [ts, limit, cursor]
               - method: GET
                 path: /api/auth.test
       chat.discord.history.read:
