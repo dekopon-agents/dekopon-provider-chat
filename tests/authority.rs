@@ -12,6 +12,8 @@ fn fixture_secret_world(world: PolicyWorld) -> PolicyWorld {
         [
             "slack-history",
             "slack-history-agent",
+            "slack-threads",
+            "slack-threads-agent",
             "discord-history",
             "discord-history-agent",
         ]
@@ -54,6 +56,10 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() {
             ),
             (
                 "chat.discord.history.read".parse().expect("discord action"),
+                "chat".parse().expect("provider"),
+            ),
+            (
+                "chat.slack.threads.read".parse().expect("threads action"),
                 "chat".parse().expect("provider"),
             ),
         ],
@@ -129,6 +135,10 @@ fn cedar_allows_only_the_matching_transport_and_read_action() {
                 provider.clone(),
             ),
             (
+                "chat.slack.threads.read".parse().expect("action"),
+                provider.clone(),
+            ),
+            (
                 "chat.send".parse().expect("future post action"),
                 provider.clone(),
             ),
@@ -199,6 +209,66 @@ fn cedar_allows_only_the_matching_transport_and_read_action() {
             .as_mapping()
             .expect("capabilities")
             .len(),
-        2
+        3
     );
+}
+
+#[test]
+fn threads_read_is_granted_separately_from_history_read() {
+    let principal: PrincipalId = "test-user".parse().expect("principal");
+    let provider: ProviderId = "chat".parse().expect("provider");
+    let world = || {
+        fixture_secret_world(
+            PolicyWorld::new(
+                [principal.clone()],
+                [
+                    "chat.slack.history.read",
+                    "chat.slack.threads.read",
+                    "chat.discord.history.read",
+                ]
+                .map(|action| (action.parse().expect("action"), provider.clone())),
+            )
+            .expect("policy world"),
+        )
+    };
+    let authorize = |engine: &PolicyEngine, action: &str, transport: &str| {
+        engine
+            .authorize(PolicyRequest {
+                principal: principal.clone(),
+                target: PolicyTarget::Capability {
+                    capability: action.parse().expect("action"),
+                    provider: provider.clone(),
+                    effect: EffectKind::ReadOnly,
+                    risk: RiskLevel::Low,
+                },
+                context: PolicyContext {
+                    via: Some("dekopon-gatewayd".into()),
+                    agent: Some("fixture-agent".into()),
+                    transport: Some(transport.into()),
+                    ..Default::default()
+                },
+            })
+            .allowed
+    };
+    let policies = include_str!("fixtures/policies.cedar");
+    let full = PolicyEngine::new(policies, &world()).expect("fixture policy");
+    assert!(authorize(&full, "chat.slack.threads.read", "slack.test"));
+    assert!(!authorize(&full, "chat.slack.threads.read", "discord.test"));
+    let history_only = policies
+        .split("\n\n")
+        .filter(|block| !block.contains("chat.slack.threads.read"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(history_only.contains("chat.slack.history.read"));
+    let history_only = PolicyEngine::new(&history_only, &world()).expect("history-only policy");
+    assert!(authorize(
+        &history_only,
+        "chat.slack.history.read",
+        "slack.test"
+    ));
+    assert!(!authorize(
+        &history_only,
+        "chat.slack.threads.read",
+        "slack.test"
+    ));
 }

@@ -3,6 +3,11 @@ permit(principal == Dekopon::Principal::"test-user",
        action == Dekopon::Action::"chat.slack.history.read", resource)
 when { context has transport && context.transport == "slack.test" };
 
+@id("slack-threads-on-slack")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"chat.slack.threads.read", resource)
+when { context has transport && context.transport == "slack.test" };
+
 @id("discord-history-on-discord")
 permit(principal == Dekopon::Principal::"test-user",
        action == Dekopon::Action::"chat.discord.history.read", resource)
@@ -21,6 +26,22 @@ permit(principal == Dekopon::Principal::"test-user",
        action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:chat/slack-history-agent")
 when { context.capability == "chat.slack.history.read" &&
+       context.selection == "default" &&
+       context has transport && context.transport == "slack.test" && context has agent && context.agent == "fixture-agent" };
+
+@id("slack-threads-secret")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"secret.use",
+       resource == Dekopon::Secret::"drn:secret:chat/slack-threads")
+when { context.capability == "chat.slack.threads.read" &&
+       context.selection == "default" &&
+       context has transport && context.transport == "slack.test" };
+
+@id("slack-threads-agent-secret")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"secret.use",
+       resource == Dekopon::Secret::"drn:secret:chat/slack-threads-agent")
+when { context.capability == "chat.slack.threads.read" &&
        context.selection == "default" &&
        context has transport && context.transport == "slack.test" && context has agent && context.agent == "fixture-agent" };
 

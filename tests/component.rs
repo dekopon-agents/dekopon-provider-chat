@@ -25,7 +25,7 @@ fn response(body: Value) -> Response {
 fn history_is_read_only_and_slack_import_is_local() {
     let manifest = provider::manifest::<Chat>().expect("manifest");
     assert_eq!(<Chat as Provider>::COMMAND_WORDS, &["chat"]);
-    assert_eq!(manifest.capabilities.len(), 3);
+    assert_eq!(manifest.capabilities.len(), 4);
     assert_eq!(
         manifest.capabilities[0].id.as_str(),
         "chat.slack.history.read"
@@ -41,6 +41,11 @@ fn history_is_read_only_and_slack_import_is_local() {
         "chat.slack.asset.import"
     );
     assert_eq!(manifest.capabilities[2].effect, EffectKind::LocalWrite);
+    assert_eq!(
+        manifest.capabilities[3].id.as_str(),
+        "chat.slack.threads.read"
+    );
+    assert_eq!(manifest.capabilities[3].effect, EffectKind::ReadOnly);
     for words in [
         ["send", "hello", "now", ""],
         ["slack", "get", "last", "0"],
@@ -310,10 +315,19 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert!(root.contains("chat slack get last N"));
     assert!(root.contains("chat slack import TS FILE_ID"));
     assert!(root.contains("chat discord get last N"));
+    assert!(root.contains(
+        "  chat slack threads [--since TS]  this Slack conversation's threads, newest activity first\n"
+    ));
+    assert!(root.contains(
+        "  chat slack get thread TS last N  up to the N newest reachable messages (1-100) of thread TS here\n"
+    ));
+    assert_eq!(root, help(&["--help"]));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
     for (words, verb) in [
         (&["slack", "--help"][..], "get"),
         (&["slack", "get", "--help"][..], "last"),
+        (&["slack", "get", "--help"][..], "thread"),
+        (&["slack", "--help"][..], "threads"),
         (&["discord", "get", "--help"][..], "last"),
     ] {
         let page = help(words);
@@ -323,4 +337,110 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
                 .is_some_and(|rest| !rest.trim().is_empty())
         }));
     }
+}
+
+#[test]
+fn component_refuses_a_non_canonical_thread_before_any_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    for input in [
+        json!({"thread":{"ts":"1760000000.1","count":1}}),
+        json!({"thread":{"ts":"0760000000.000001","count":1}}),
+        json!({"thread":{"ts":"1760000000.000001","count":0}}),
+        json!({"thread":{"ts":"1760000000.000001","count":1,"channel":"Cforeign"}}),
+        json!({"since":"1760000000"}),
+        json!({"since":"1760000000.000001","thread":{"ts":"1760000000.000001","count":1}}),
+        json!({"channel":"Cforeign"}),
+    ] {
+        let refused = Harness::<Chat>::get(component())
+            .http(HttpScript::new(
+                "localhost",
+                "GET",
+                response(json!({"ok":true,"messages":[]})),
+            ))
+            .call("chat.slack.threads.read", input.clone())?;
+        assert_ne!(refused.status, 0, "{input}");
+        assert!(refused.http_calls.is_empty(), "{input}");
+    }
+    Ok(())
+}
+
+#[test]
+fn native_slack_threads_reads_the_attested_conversation_without_a_channel() {
+    let native = Native::<Chat>::new().http(HttpScript::new(
+        "slack.com",
+        "GET",
+        response(json!({"ok":true,"has_more":false,"messages":[
+            {"ts":"1760000000.000001","thread_ts":"1760000000.000001","reply_count":1,
+             "latest_reply":"1760000000.000009","text":"root"}
+        ]})),
+    ));
+    let listed = native.call("chat.slack.threads.read", &json!({}).to_string());
+    assert_eq!(listed.status, 0, "{}", listed.stderr);
+    let read = native.call(
+        "chat.slack.threads.read",
+        &json!({"thread":{"ts":"1760000000.000001","count":1}}).to_string(),
+    );
+    assert_eq!(read.status, 0, "{}", read.stderr);
+    let sent = native.requests();
+    assert_eq!(
+        sent.iter()
+            .map(|request| request.uri.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://slack.com/api/conversations.history?limit=100",
+            "https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=20",
+        ]
+    );
+    assert!(sent.iter().all(|request| {
+        !request.uri.contains("channel")
+            && request
+                .headers
+                .iter()
+                .all(|h| !h.name.eq_ignore_ascii_case("authorization"))
+    }));
+    let result: Value = serde_json::from_slice(&listed.stdout).expect("listing JSON");
+    assert_eq!(
+        result,
+        json!({"threads":[{"ts":"1760000000.000001","replies":1,
+            "latest_reply":"1760000000.000009","text":"root"}],"truncated":false})
+    );
+}
+
+#[test]
+fn native_slack_base_url_setting_replaces_only_the_slack_origin() {
+    let page = json!({"ok":true,"messages":[]});
+    for (capability, input) in [
+        ("chat.slack.history.read", json!({"count":1})),
+        ("chat.slack.threads.read", json!({})),
+    ] {
+        let native = Native::<Chat>::new()
+            .settings(json!({"slackBaseUrl":"https://slack.test"}))
+            .http(HttpScript::new("slack.test", "GET", response(page.clone())));
+        let read = native.call(capability, &input.to_string());
+        assert_eq!(read.status, 0, "{}", read.stderr);
+        let sent = native.requests();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0]
+                .uri
+                .starts_with("https://slack.test/api/conversations."),
+            "{}",
+            sent[0].uri
+        );
+        let refused = Native::<Chat>::new()
+            .settings(json!({"slackBaseUrl":"https://slack.test","discordBaseUrl":"x"}))
+            .http(HttpScript::new("slack.test", "GET", response(page.clone())));
+        assert_ne!(refused.call(capability, &input.to_string()).status, 0);
+        assert!(refused.requests().is_empty());
+    }
+    let discord = Native::<Chat>::new()
+        .settings(json!({"slackBaseUrl":"https://slack.test"}))
+        .http(HttpScript::new("discord.com", "GET", response(json!([]))));
+    let read = discord.call("chat.discord.history.read", &json!({"count":1}).to_string());
+    assert_eq!(read.status, 0, "{}", read.stderr);
+    assert!(
+        discord.requests()[0]
+            .uri
+            .starts_with("https://discord.com/")
+    );
 }
