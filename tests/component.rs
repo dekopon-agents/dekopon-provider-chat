@@ -1,3 +1,5 @@
+#[path = "component/slack_canvas.rs"]
+mod slack_canvas;
 #[path = "component/slack_trailer.rs"]
 mod slack_trailer;
 
@@ -25,7 +27,7 @@ fn response(body: Value) -> Response {
 fn history_is_read_only_and_slack_import_is_local() {
     let manifest = provider::manifest::<Chat>().expect("manifest");
     assert_eq!(<Chat as Provider>::COMMAND_WORDS, &["chat"]);
-    assert_eq!(manifest.capabilities.len(), 5);
+    assert_eq!(manifest.capabilities.len(), 7);
     assert_eq!(
         manifest.capabilities[0].id.as_str(),
         "chat.slack.history.read"
@@ -52,6 +54,15 @@ fn history_is_read_only_and_slack_import_is_local() {
     );
     assert_eq!(manifest.capabilities[4].effect, EffectKind::ReadOnly);
     assert_eq!(manifest.capabilities[4].risk, RiskLevel::Low);
+    for (capability, id) in manifest.capabilities[5..]
+        .iter()
+        .zip(["chat.slack.canvas.locate", "chat.slack.canvas.read"])
+    {
+        assert_eq!(capability.id.as_str(), id);
+        assert_eq!(capability.effect, EffectKind::ReadOnly);
+        assert_eq!(capability.risk, RiskLevel::Low);
+        assert_eq!(capability.input_schema["additionalProperties"], false);
+    }
     assert_eq!(
         manifest.capabilities[4].input_schema["additionalProperties"],
         false
@@ -329,6 +340,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     }
     assert!(root.contains("chat slack get last N"));
     assert!(root.contains("chat slack import TS FILE_ID"));
+    assert!(root.contains("chat slack canvas read TS FILE_ID"));
     assert!(root.contains("chat discord get last N"));
     assert!(root.contains(
         "  chat slack threads [--since TS]  this Slack conversation's threads, newest activity first\n"
@@ -339,9 +351,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert_eq!(root, help(&["--help"]));
     assert!(root.lines().any(|line| {
         line.trim_start().starts_with("slack")
-            && line.ends_with(
-                "Read this Slack conversation's threads, or import a file from this thread",
-            )
+            && line.ends_with("Read this Slack conversation or import an image from this thread")
     }));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
     assert!(
@@ -357,6 +367,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
         (&["slack", "get", "--help"][..], "last"),
         (&["slack", "get", "--help"][..], "thread"),
         (&["slack", "--help"][..], "threads"),
+        (&["slack", "canvas", "--help"][..], "read"),
         (&["discord", "get", "--help"][..], "last"),
     ] {
         let page = help(words);

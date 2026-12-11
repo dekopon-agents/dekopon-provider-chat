@@ -81,3 +81,33 @@ permit(principal == Dekopon::Principal::"test-user",
 when { context.capability == "chat.discord.history.read" &&
        context.selection == "default" &&
        context has transport && context.transport == "discord.test" && context has agent && context.agent == "fixture-agent" };
+
+@id("slack-canvas-locate-on-attested-thread")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"chat.slack.canvas.locate", resource)
+when { context.agent == "fixture-agent"
+       && context has transport && context.transport == "slack.test"
+       && context has conversation && context.conversation.kind == "thread"
+       && context.conversation has container && context.conversation.container == "tfixture"
+       && context.conversation.id == "cfixture" && context.conversation has thread };
+
+@id("slack-canvas-read-on-attested-thread")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"chat.slack.canvas.read", resource)
+when { context.agent == "fixture-agent"
+       && context has transport && context.transport == "slack.test"
+       && context has conversation && context.conversation.kind == "thread"
+       && context.conversation has container && context.conversation.container == "tfixture"
+       && context.conversation.id == "cfixture" && context.conversation has thread };
+
+@id("slack-canvas-read-markdown-request-only")
+forbid(principal, action == Dekopon::Action::"chat.slack.canvas.read", resource)
+when { context has request }
+unless { context.request.method == "POST"
+         && context.request.url.host == "slack.com"
+         && context.request.url.path == "/api/canvases.getContent"
+         && !(context.request.url has query)
+         && context.request has body
+         && context.request.body has canvas_id
+         && context.request.body.canvas_id like "F*"
+         && context.request.body == {canvas_id: context.request.body.canvas_id, content_type: "markdown"} };

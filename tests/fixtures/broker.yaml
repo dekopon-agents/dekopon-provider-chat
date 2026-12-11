@@ -103,3 +103,29 @@ capabilities:
                 path: /api/v10/channels/{conversation.apiChannel}/messages
                 query:
                   allowed: [limit, before]
+      chat.slack.canvas.locate:
+        defaultSecretUse: { drn: "drn:secret:chat/slack-canvas-locate", sink: httpBearer }
+        constraints:
+          timeoutMs: 10000
+          http:
+            allowedHosts: [slack.com]
+            allowedMethods: [GET]
+            maxRequests: 1
+            maxRequestBytes: 1024
+            maxResponseBytes: 524288
+            requestTemplates:
+              - method: GET
+                path: /api/conversations.replies
+                query:
+                  pinned: {channel: conversation.id, ts: conversation.thread}
+                  allowed: [oldest, inclusive, limit]
+      chat.slack.canvas.read:
+        defaultSecretUse: { drn: "drn:secret:chat/slack-canvas-read", sink: httpBearer }
+        constraints:
+          timeoutMs: 20000
+          http:
+            allowedHosts: [slack.com]
+            allowedMethods: [POST]
+            maxRequests: 1
+            maxRequestBytes: 1024
+            maxResponseBytes: 262144
