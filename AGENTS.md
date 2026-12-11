@@ -1,6 +1,6 @@
 # Guidance for coding agents
 
-The Chat provider exposes scoped history, Slack sibling-thread reads and Slack attachment import proposals. [README.md](README.md) describes its interface.
+The Chat provider exposes scoped history, Slack sibling-thread reads, native canvas reads and Slack attachment import proposals. [README.md](README.md) describes its interface.
 
 ## Contract
 
@@ -14,6 +14,7 @@ The Chat provider exposes scoped history, Slack sibling-thread reads and Slack a
 - Slack history reads `conversations.replies` at the claimed thread and conditionally calls `auth.test` to identify bot footers. Slack threads lists roots with `conversations.history` and reads one with `conversations.replies`, under its own capability. Discord reads the attested API channel. Each history capability has its own credential binding and GET request template. The component performs no external writes or file downloads.
 - The guest never sets `authorization`. The broker injects destination-bound credentials after request validation. Do not expose tokens, private response headers, URLs or platform error bodies in outputs.
 - History attachment entries are metadata only (`available:false`). A separate local import grant permits the Slack gateway to resolve an exact message and file ID in the current thread. The component validates the proposal and uses no HTTP for import. Bound messages, pages and output text. The broker bounds decoded response bytes. Report failed history pages as errors.
+- Canvas reads use a separately granted lookup whose GET template pins the current conversation and thread. Match both caller-provided IDs and the native canvas MIME type before fetching Markdown. The content binding and request fence allow only the Markdown POST. Never return private file URLs or raw Slack errors.
 
 ## Build and verify
 

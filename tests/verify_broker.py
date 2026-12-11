@@ -15,6 +15,7 @@ COMPONENT = pathlib.Path(os.environ.get("DEKOPON_PROVIDER_COMPONENT", ROOT / "ch
 SECRET_NAMES = (
     "slack-history", "slack-history-agent", "slack-threads", "slack-threads-agent", "slack-roster", "slack-roster-agent",
     "discord-history", "discord-history-agent",
+    "slack-canvas-locate", "slack-canvas-read",
 )
 
 
@@ -68,6 +69,8 @@ def main():
         "slack-threads": "chat.slack.threads.read",
         "slack-roster": "chat.slack.members.read",
         "discord-history": "chat.discord.history.read",
+        "slack-canvas-locate": "chat.slack.canvas.locate",
+        "slack-canvas-read": "chat.slack.canvas.read",
     }
     for only, capability in capabilities.items():
         temporary, path = fixture()

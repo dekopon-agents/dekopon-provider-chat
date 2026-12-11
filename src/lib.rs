@@ -1,3 +1,4 @@
+mod slack_canvas;
 mod slack_trailer;
 
 use clap::{Parser, Subcommand};
@@ -28,7 +29,8 @@ const CHAT_HELP: &str = "\
   chat slack get last N            up to the N newest reachable messages (1-100) of this Slack thread
   chat slack threads [--since TS]  this Slack conversation's threads, newest activity first
   chat slack get thread TS last N  up to the N newest reachable messages (1-100) of thread TS here
-  chat slack import TS FILE_ID     import a file attached to a message in this thread
+  chat slack import TS FILE_ID     import an image attached to a message in this thread
+  chat slack canvas read TS FILE_ID  read Markdown from a Slack canvas attached to a message in this thread
   chat slack members               the people in this Slack conversation, with their ids and names
   chat discord get last N          up to the N newest messages (1-100) of this Discord conversation
 In a one-to-one direct message you need no mention and no `follow`.
@@ -43,7 +45,7 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Platform {
-    /// Read this Slack conversation's threads, or import a file from this thread
+    /// Read this Slack conversation or import an image from this thread
     Slack {
         #[command(subcommand)]
         action: SlackAction,
@@ -70,8 +72,13 @@ enum SlackAction {
     },
     /// List the people in this conversation with their Slack ids and names
     Members,
-    /// Import a file attached to a message in the current Slack thread.
+    /// Import an image attached to a message in the current Slack thread
     Import { message_ts: String, file_id: String },
+    /// Read a native Slack canvas attached to a message in the current thread
+    Canvas {
+        #[command(subcommand)]
+        action: slack_canvas::CanvasAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -114,6 +121,8 @@ impl Provider for Chat {
         SlackAssetImport,
         SlackThreads,
         SlackMembers,
+        slack_canvas::SlackCanvasLocate,
+        slack_canvas::SlackCanvasRead,
     );
 
     fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
@@ -179,6 +188,9 @@ impl Provider for Chat {
                 }
                 Ok(Proposal::to::<SlackAssetImport>(input))
             }
+            Platform::Slack {
+                action: SlackAction::Canvas { action },
+            } => slack_canvas::propose(action, stdin_piped),
             Platform::Discord {
                 action:
                     Action::Get {
@@ -212,13 +224,16 @@ impl SlackAssetInput {
     fn valid(&self) -> bool {
         self.message_ts.len() <= 24
             && timestamp(&self.message_ts).is_some()
-            && (2..=32).contains(&self.file_id.len())
-            && self.file_id.starts_with('F')
-            && self
-                .file_id
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && slack_file_id(&self.file_id)
     }
+}
+
+fn slack_file_id(id: &str) -> bool {
+    (2..=32).contains(&id.len())
+        && id.starts_with('F')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 pub struct SlackAssetImport;
