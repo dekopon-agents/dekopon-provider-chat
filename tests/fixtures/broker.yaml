@@ -129,3 +129,11 @@ capabilities:
             maxRequests: 1
             maxRequestBytes: 1024
             maxResponseBytes: 262144
+      chat.slack.message.post:
+        constraints: { timeoutMs: 5000 }
+      chat.slack.message.edit:
+        constraints: { timeoutMs: 5000 }
+      chat.slack.message.delete:
+        constraints: { timeoutMs: 5000 }
+      chat.slack.message.permalink:
+        constraints: { timeoutMs: 5000 }
