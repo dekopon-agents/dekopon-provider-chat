@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+### Added
+
+- Read Markdown from a native Slack canvas attached to an exact message in the current thread.
+
+### Changed
+
+- Release builds are size-optimized: the component is about a third smaller, with no behavior change.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
