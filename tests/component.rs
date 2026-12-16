@@ -1,5 +1,7 @@
 #[path = "component/slack_canvas.rs"]
 mod slack_canvas;
+#[path = "component/slack_message.rs"]
+mod slack_message;
 #[path = "component/slack_trailer.rs"]
 mod slack_trailer;
 
@@ -27,7 +29,7 @@ fn response(body: Value) -> Response {
 fn history_is_read_only_and_slack_import_is_local() {
     let manifest = provider::manifest::<Chat>().expect("manifest");
     assert_eq!(<Chat as Provider>::COMMAND_WORDS, &["chat"]);
-    assert_eq!(manifest.capabilities.len(), 7);
+    assert_eq!(manifest.capabilities.len(), 11);
     assert_eq!(
         manifest.capabilities[0].id.as_str(),
         "chat.slack.history.read"
@@ -351,7 +353,9 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert_eq!(root, help(&["--help"]));
     assert!(root.lines().any(|line| {
         line.trim_start().starts_with("slack")
-            && line.ends_with("Read this Slack conversation or import an image from this thread")
+            && line.ends_with(
+                "Read and post in this Slack conversation or import an image from this thread",
+            )
     }));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
     assert!(

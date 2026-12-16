@@ -111,3 +111,31 @@ unless { context.request.method == "POST"
          && context.request.body has canvas_id
          && context.request.body.canvas_id like "F*"
          && context.request.body == {canvas_id: context.request.body.canvas_id, content_type: "markdown"} };
+
+@id("slack-message-post-in-attested-conversation")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"chat.slack.message.post", resource)
+when { context.agent == "fixture-agent"
+       && context has transport && context.transport == "slack.test"
+       && context has conversation };
+
+@id("slack-message-edit-in-attested-conversation")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"chat.slack.message.edit", resource)
+when { context.agent == "fixture-agent"
+       && context has transport && context.transport == "slack.test"
+       && context has conversation };
+
+@id("slack-message-delete-in-attested-conversation")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"chat.slack.message.delete", resource)
+when { context.agent == "fixture-agent"
+       && context has transport && context.transport == "slack.test"
+       && context has conversation };
+
+@id("slack-message-permalink-in-attested-conversation")
+permit(principal == Dekopon::Principal::"test-user",
+       action == Dekopon::Action::"chat.slack.message.permalink", resource)
+when { context.agent == "fixture-agent"
+       && context has transport && context.transport == "slack.test"
+       && context has conversation };

@@ -5,8 +5,8 @@ use dekopon_policy::{
     HttpRequestFacts, PolicyContext, PolicyConversation, PolicyEngine, PolicyRequest, PolicyTarget,
     PolicyWorld, RequestBody,
 };
-use dekopon_provider_sdk::EffectKind;
 use dekopon_provider_sdk::provider;
+use dekopon_provider_sdk::{CommandRunOutcome, EffectKind};
 
 fn broker_fixture() -> serde_yaml_ng::Value {
     serde_yaml_ng::from_str(include_str!("fixtures/broker.yaml")).expect("valid broker fixture")
@@ -194,7 +194,7 @@ fn cedar_allows_only_the_matching_transport_and_read_action() {
             .as_mapping()
             .expect("capabilities")
             .len(),
-        6
+        10
     );
 }
 
@@ -368,5 +368,89 @@ fn canvas_content_policy_fences_host_path_method_query_and_closed_markdown_body(
             decision.allowed, allowed,
             "{method} {host} {path}?{query} {body}: {decision:?}"
         );
+    }
+}
+
+#[test]
+fn message_commands_are_proposed_and_permitted_only_under_their_own_grant() {
+    let fixture = broker_fixture();
+    let manifest = provider::manifest::<Chat>().expect("manifest");
+    let policies = include_str!("fixtures/policies.cedar");
+    let engine = PolicyEngine::new(policies, &fixture_world()).expect("fixture policy");
+    let ts = "1700000000.000100";
+    for (verb, argv, input) in [
+        (
+            "post",
+            vec!["slack", "message", "post", "hi"],
+            serde_json::json!({"text": "hi"}),
+        ),
+        (
+            "edit",
+            vec!["slack", "message", "edit", ts, "hi"],
+            serde_json::json!({"ts": ts, "text": "hi"}),
+        ),
+        (
+            "delete",
+            vec!["slack", "message", "delete", ts],
+            serde_json::json!({"ts": ts}),
+        ),
+        (
+            "permalink",
+            vec!["slack", "message", "permalink", ts],
+            serde_json::json!({"ts": ts}),
+        ),
+    ] {
+        let action = format!("chat.slack.message.{verb}");
+        let argv = argv.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        assert!(
+            matches!(
+                provider::command::<Chat>(&argv, false),
+                CommandRunOutcome::Proposed { capability, input: proposed, secret_use: None }
+                    if capability.as_str() == action && proposed == input
+            ),
+            "{action}"
+        );
+        let entry = &fixture["capabilities"]["chat"]["capabilities"][action.as_str()];
+        assert!(entry["constraints"]["timeoutMs"].is_u64(), "{action}");
+        assert!(entry["constraints"]["http"].is_null(), "{action}");
+        assert!(entry["defaultSecretUse"].is_null(), "{action}");
+        let declared = manifest
+            .capabilities
+            .iter()
+            .find(|capability| capability.id.as_str() == action)
+            .expect("declared capability");
+        let request = PolicyRequest {
+            principal: "test-user".parse().expect("principal"),
+            target: PolicyTarget::Capability {
+                capability: action.parse().expect("capability"),
+                provider: "chat".parse().expect("provider"),
+                effect: declared.effect,
+                risk: declared.risk,
+            },
+            context: canvas_request(&action).context,
+        };
+        assert!(engine.authorize(request.clone()).allowed, "{action}");
+        let variants: &[fn(&mut PolicyRequest)] = &[
+            |request| request.principal = "other-user".parse().expect("other principal"),
+            |request| request.context.agent = Some("foreign-agent".into()),
+            |request| request.context.transport = Some("discord.test".into()),
+            |request| request.context.conversation = None,
+        ];
+        for (index, variant) in variants.iter().enumerate() {
+            let mut refused = request.clone();
+            variant(&mut refused);
+            assert!(
+                !engine.authorize(refused).allowed,
+                "{action}, variant {index}"
+            );
+        }
+        let ungranted = policies
+            .split("\n\n")
+            .filter(|block| !block.contains(&format!("\"{action}\"")))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert_ne!(ungranted.len(), policies.len(), "{action} has a grant");
+        let ungranted = PolicyEngine::new(&ungranted, &fixture_world()).expect("policy");
+        assert!(!ungranted.authorize(request).allowed, "{action}");
     }
 }

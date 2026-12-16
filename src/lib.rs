@@ -1,4 +1,5 @@
 mod slack_canvas;
+mod slack_message;
 mod slack_trailer;
 
 use clap::{Parser, Subcommand};
@@ -32,6 +33,11 @@ const CHAT_HELP: &str = "\
   chat slack import TS FILE_ID     import an image attached to a message in this thread
   chat slack canvas read TS FILE_ID  read Markdown from a Slack canvas attached to a message in this thread
   chat slack members               the people in this Slack conversation, with their ids and names
+  chat slack message post [TEXT]   post TEXT, or only the files queued for your reply, here
+  chat slack message edit TS TEXT  replace the text of your message TS
+  chat slack message delete TS     delete your message TS
+  chat slack message permalink TS  a link to message TS in this conversation
+Edit and delete work only on messages you posted in this conversation.
   chat discord get last N          up to the N newest messages (1-100) of this Discord conversation
 In a one-to-one direct message you need no mention and no `follow`.
 To mention someone in Slack, write `<@ID>` using the asker's own Slack mention of that person in this conversation or one unambiguous `chat slack members` match. If neither identifies them, ask the asker to @-mention them. Never take an id from your own earlier replies, and never make one up.";
@@ -45,7 +51,7 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Platform {
-    /// Read this Slack conversation or import an image from this thread
+    /// Read and post in this Slack conversation or import an image from this thread
     Slack {
         #[command(subcommand)]
         action: SlackAction,
@@ -78,6 +84,11 @@ enum SlackAction {
     Canvas {
         #[command(subcommand)]
         action: slack_canvas::CanvasAction,
+    },
+    /// Post in this conversation, or edit, delete or link a message here
+    Message {
+        #[command(subcommand)]
+        action: slack_message::MessageAction,
     },
 }
 
@@ -113,7 +124,7 @@ pub struct Chat;
 impl Provider for Chat {
     const ID: &'static str = "chat";
     const COMMAND_WORDS: &'static [&'static str] = &["chat"];
-    const DESCRIPTION: &'static str = "Read text from an attested chat conversation";
+    const DESCRIPTION: &'static str = "Read text from, and post in, an attested chat conversation";
     type Args = Args;
     type Capabilities = (
         SlackHistory,
@@ -123,6 +134,10 @@ impl Provider for Chat {
         SlackMembers,
         slack_canvas::SlackCanvasLocate,
         slack_canvas::SlackCanvasRead,
+        slack_message::Post,
+        slack_message::Edit,
+        slack_message::Delete,
+        slack_message::Permalink,
     );
 
     fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
@@ -191,6 +206,9 @@ impl Provider for Chat {
             Platform::Slack {
                 action: SlackAction::Canvas { action },
             } => slack_canvas::propose(action, stdin_piped),
+            Platform::Slack {
+                action: SlackAction::Message { action },
+            } => slack_message::propose(action, stdin_piped),
             Platform::Discord {
                 action:
                     Action::Get {
