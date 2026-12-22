@@ -890,7 +890,7 @@ fn read_discord(
                 id: bounded(&message.id, 64),
                 author: bounded(&message.author.id, 256),
                 time: bounded(&message.timestamp, 64),
-                text: bounded(&message.content, MAX_TEXT),
+                text: message_text(&message.content),
                 assets: message
                     .attachments
                     .into_iter()
@@ -934,6 +934,19 @@ fn history_http_error(error: HttpError) -> HistoryError {
 
 fn bounded(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
+}
+
+fn message_text(value: &str) -> String {
+    let mut chars = value.chars();
+    let prefix: String = chars.by_ref().take(MAX_TEXT).collect();
+    let remaining = chars.count();
+    if remaining == 0 {
+        return prefix;
+    }
+    let total = MAX_TEXT + remaining;
+    format!(
+        "{prefix}\n[this read shows the first {MAX_TEXT} of {total} characters; the chat has the rest]"
+    )
 }
 
 fn timestamp(ts: &str) -> Option<(u64, u64)> {
@@ -1170,12 +1183,12 @@ fn read_slack(
             let candidate = footer
                 .filter(|_| upload)
                 .and_then(|footer| footer_free_text(&message, &footer))
-                .map(|answer| (message.user.clone(), bounded(answer, MAX_TEXT)));
+                .map(|answer| (message.user.clone(), message_text(answer)));
             messages.push(Message {
                 id: bounded(&message.ts, 64),
                 time: bounded(&message.ts, 64),
                 author: bounded(&message.user, 256),
-                text: bounded(&message.text, MAX_TEXT),
+                text: message_text(&message.text),
                 assets: message
                     .files
                     .into_iter()
@@ -1559,7 +1572,13 @@ mod tests {
             )
         })
         .expect("broker-bounded page");
-        assert_eq!(result.messages[0].text.len(), MAX_TEXT);
+        assert_eq!(
+            result.messages[0].text,
+            format!(
+                "{}\n[this read shows the first 4096 of 71680 characters; the chat has the rest]",
+                "a".repeat(4096)
+            )
+        );
         assert!(!result.truncated);
     }
 
@@ -1598,6 +1617,30 @@ mod tests {
     fn native_missing_messages_cannot_masquerade_as_empty_history() {
         let result = read_slack(1, None, &SLACK, &mut |_| response(200, json!({"ok":true})));
         assert!(matches!(result, Err(HistoryError::InvalidResponse)));
+    }
+
+    #[test]
+    fn native_discord_marks_only_shortened_messages_and_counts_characters() {
+        let prefix = "é".repeat(4096);
+        let long = format!("{prefix}{}", "界".repeat(904));
+        let result = read_discord(2, &DISCORD, &mut |_| {
+            response(
+                200,
+                json!([
+                    {"id":"2","author":{"id":"1"},"timestamp":"2","content":long},
+                    {"id":"1","author":{"id":"1"},"timestamp":"1","content":prefix}
+                ]),
+            )
+        })
+        .expect("history");
+        assert_eq!(result.messages[0].text, prefix);
+        assert_eq!(
+            result.messages[1].text,
+            format!(
+                "{prefix}\n[this read shows the first 4096 of 5000 characters; the chat has the rest]"
+            )
+        );
+        assert!(!result.truncated);
     }
 
     #[test]
@@ -1931,12 +1974,24 @@ mod tests {
 
     #[test]
     fn native_slack_strips_before_bounding_so_truncation_cannot_hide_the_footer() {
-        let answer = "a".repeat(MAX_TEXT - 1);
+        let prefix = "a".repeat(4096);
+        let long = format!("{prefix}{}", "b".repeat(904));
         let (result, _) = read_page(
-            vec![reply(BOT, true, &format!("{answer} {FOOTER}"), marked())],
+            vec![
+                reply(BOT, true, &format!("{prefix} {FOOTER}"), marked()),
+                reply(BOT, true, &format!("{long} {FOOTER}"), marked()),
+            ],
             response(200, identity()),
         );
-        assert_eq!(result.expect("long answer").messages[0].text, answer);
+        let result = result.expect("long answers");
+        assert_eq!(result.messages[0].text, prefix);
+        assert_eq!(
+            result.messages[1].text,
+            format!(
+                "{prefix}\n[this read shows the first 4096 of 5000 characters; the chat has the rest]"
+            )
+        );
+        assert!(!result.truncated);
     }
 
     #[test]
