@@ -29,7 +29,7 @@ dekopon-core = "=0.106.0"
 dekopon-policy = "=0.106.0"
 serde_yaml_ng = "=0.10.0"
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros"] }
-wasmtime = { version = "=50.0.4", default-features = false, features = ["component-model", "cranelift", "runtime"] }
+wasmtime = { version = "=50.0.5", default-features = false, features = ["component-model", "cranelift", "runtime"] }
 
 [profile.release]
 codegen-units = 1
