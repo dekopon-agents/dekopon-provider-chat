@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+
+- `chat slack message post`, `edit`, `delete` and `permalink` propose posting in the current Slack conversation and managing the agent's own messages there. Each has its own `chat.slack.message.*` capability to configure and grant. The gateway makes the Slack calls, so they need Dekopon 0.126.0 or newer.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
