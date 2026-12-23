@@ -295,7 +295,8 @@ impl From<HistoryError> for CanvasError {
             HistoryError::InvalidCount
             | HistoryError::InvalidThread
             | HistoryError::MixedSelection
-            | HistoryError::InvalidResponse => Self::InvalidResponse,
+            | HistoryError::InvalidResponse
+            | HistoryError::NarrowGrant => Self::InvalidResponse,
         }
     }
 }

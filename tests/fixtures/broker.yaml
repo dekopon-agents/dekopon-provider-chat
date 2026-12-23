@@ -34,7 +34,7 @@ capabilities:
           http:
             allowedHosts: [slack.com]
             allowedMethods: [GET]
-            maxRequests: 3
+            maxRequests: 12
             maxRequestBytes: 1024
             maxResponseBytes: 524288
             requestTemplates:
@@ -42,7 +42,7 @@ capabilities:
                 path: /api/conversations.replies
                 query:
                   pinned: {channel: conversation.id, ts: conversation.thread}
-                  allowed: [limit, cursor]
+                  allowed: [limit, oldest]
               - method: GET
                 path: /api/auth.test
       chat.slack.threads.read:
@@ -52,7 +52,7 @@ capabilities:
           http:
             allowedHosts: [slack.com]
             allowedMethods: [GET]
-            maxRequests: 3
+            maxRequests: 12
             maxRequestBytes: 1024
             maxResponseBytes: 524288
             requestTemplates:
@@ -65,7 +65,7 @@ capabilities:
                 path: /api/conversations.replies
                 query:
                   pinned: {channel: conversation.id}
-                  allowed: [ts, limit, cursor]
+                  allowed: [ts, limit, oldest]
               - method: GET
                 path: /api/auth.test
       chat.slack.members.read:

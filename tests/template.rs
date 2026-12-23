@@ -27,8 +27,12 @@ async fn denied(thread: bool, method: &str, uri: &str) {
 }
 
 async fn denied_by(capability: &str, thread: bool, method: &str, uri: &str) {
+    denied_under(constraints(capability), thread, method, uri).await;
+}
+
+async fn denied_under(grant: HttpConstraints, thread: bool, method: &str, uri: &str) {
     let mut client = BufferedHttpClient::authorized(
-        constraints(capability),
+        grant,
         HttpHostCeilings {
             max_requests: 33,
             ..HttpHostCeilings::default()
@@ -66,6 +70,30 @@ async fn missing_thread_and_foreign_channel_or_timestamp_deny_before_dns() {
     )
     .await;
     denied(true, "GET", "/api/conversations.history?limit=5").await;
+    denied(true, "GET", "/api/conversations.replies?limit=5&cursor=abc").await;
+    denied(
+        false,
+        "GET",
+        "/api/conversations.replies?limit=5&oldest=1760000000.000009",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_three_request_grant_without_oldest_denies_the_later_read_by_its_query() {
+    let mut grant = constraints("slack.history.read");
+    grant.max_requests = 3;
+    grant.request_templates = serde_yaml_ng::from_str(
+        "[{method: GET, path: /api/conversations.replies, query: {pinned: {channel: conversation.id, ts: conversation.thread}, allowed: [limit, cursor]}}]",
+    )
+    .expect("narrow templates");
+    denied_under(
+        grant,
+        true,
+        "GET",
+        "/api/conversations.replies?limit=20&oldest=1760000000.000009",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -179,7 +207,9 @@ async fn attested_root_slots_only_send_their_own_replies_uri() {
         let response = client
             .send(Request {
                 method: "GET".into(),
-                uri: format!("http://{address}/api/conversations.replies?limit=1"),
+                uri: format!(
+                    "http://{address}/api/conversations.replies?limit=1&oldest=1760000001.000009"
+                ),
                 headers: vec![],
                 body: vec![],
             })
@@ -189,7 +219,7 @@ async fn attested_root_slots_only_send_their_own_replies_uri() {
         let captured = receiver.join().expect("receiver");
         assert!(
             captured.starts_with(&format!(
-                "GET /api/conversations.replies?limit=1&channel={channel}&ts={root} HTTP/1.1\r\n"
+                "GET /api/conversations.replies?limit=1&oldest=1760000001.000009&channel={channel}&ts={root} HTTP/1.1\r\n"
             )),
             "{captured}"
         );
@@ -295,8 +325,8 @@ async fn threads_history_and_replies_take_the_channel_from_the_attested_slot() {
         ),
         (
             true,
-            "/api/conversations.replies?ts=1760000000.000002&limit=20&cursor=abc",
-            "/api/conversations.replies?ts=1760000000.000002&limit=20&cursor=abc&channel=Cclaim",
+            "/api/conversations.replies?ts=1760000000.000002&limit=20&oldest=1760000000.000009",
+            "/api/conversations.replies?ts=1760000000.000002&limit=20&oldest=1760000000.000009&channel=Cclaim",
         ),
         (true, "/api/auth.test", "/api/auth.test"),
     ] {
@@ -316,6 +346,7 @@ async fn threads_guest_channel_unlisted_keys_and_auth_test_queries_deny_before_d
         "/api/conversations.history?oldest=1760000000.000001&limit=100",
         "/api/conversations.history?ts=1760000000.000001&limit=100",
         "/api/conversations.replies?ts=1760000000.000002&latest=1760000000.000003",
+        "/api/conversations.replies?ts=1760000000.000002&limit=20&cursor=abc",
         "/api/conversations.list?limit=100",
         "/api/conversations.info",
         "/api/auth.test?channel=Cforeign",
@@ -340,30 +371,26 @@ async fn threads_guest_channel_unlisted_keys_and_auth_test_queries_deny_before_d
 }
 
 #[test]
-fn threads_budget_covers_three_listing_pages_and_a_thread_read() {
-    let fixture: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(include_str!("fixtures/broker.yaml")).expect("broker fixture");
-    let requests = fixture["capabilities"]["chat"]["capabilities"]["chat.slack.threads.read"]
-        ["constraints"]["http"]["maxRequests"]
-        .as_u64()
-        .expect("maxRequests");
-    assert!(requests >= 3, "{requests}");
+fn slack_thread_read_budgets_cover_eleven_reads_and_the_identity_request() {
     let secrets: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("fixtures/secret-map.yaml")).expect("secret map");
-    let injections = secrets["secrets"]
-        .as_sequence()
-        .expect("secrets")
-        .iter()
-        .flat_map(|secret| secret["bindings"].as_sequence().expect("bindings"))
-        .filter(|binding| {
-            binding["capabilities"]
-                .as_sequence()
-                .is_some_and(|ids| ids.iter().any(|id| id == "chat.slack.threads.read"))
-        })
-        .map(|binding| binding["maxInjections"].as_u64().expect("maxInjections"))
-        .collect::<Vec<_>>();
-    assert_eq!(injections.len(), 2);
-    assert!(injections.iter().all(|&n| n >= 3), "{injections:?}");
+    for capability in ["slack.history.read", "slack.threads.read"] {
+        assert_eq!(constraints(capability).max_requests, 12, "{capability}");
+        let id = format!("chat.{capability}");
+        let injections = secrets["secrets"]
+            .as_sequence()
+            .expect("secrets")
+            .iter()
+            .flat_map(|secret| secret["bindings"].as_sequence().expect("bindings"))
+            .filter(|binding| {
+                binding["capabilities"]
+                    .as_sequence()
+                    .is_some_and(|ids| ids.iter().any(|bound| bound == id.as_str()))
+            })
+            .map(|binding| binding["maxInjections"].as_u64().expect("maxInjections"))
+            .collect::<Vec<_>>();
+        assert_eq!(injections, [12, 12], "{capability}");
+    }
 }
 
 #[tokio::test]
