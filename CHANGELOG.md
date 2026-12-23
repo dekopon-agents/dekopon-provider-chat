@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
+### Changed
+
+- Slack thread reads need `oldest` allowed on `conversations.replies`, and `maxRequests` and `maxInjections` of 12, to read past the first page.
+
+### Fixed
+
+- `chat slack get last N` and `chat slack get thread TS last N` return the newest N messages of a long thread, or say in `incomplete` that they were not reached.
+
 ## [0.6.0] - 2026-12-23
 
 ### Fixed
