@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+### Fixed
+
+- Slack and Discord history reads say how many characters they show when they shorten a message.
+- `chat discord get` returns the bot's long answers instead of empty text, and leaves the gateway's model, steps and time line out of its answers.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added
