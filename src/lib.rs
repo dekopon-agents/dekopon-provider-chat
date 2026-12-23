@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
 
@@ -23,6 +24,9 @@ const MAX_TEXT: usize = 4096;
 const ROOT_TEXT: usize = 280;
 const THREAD_PAGE: usize = 100;
 const THREAD_PAGES: usize = 3;
+const REPLIES_READS: u32 = 11;
+const SLACK_REQUESTS: u32 = REPLIES_READS + 1;
+const LAST_TS: u64 = 9_999_999_999_999_999;
 const FOOTER_CHEVRON: &str = "\u{203a} ";
 const FOOTER_MARKER: &str = "dekopon-footer:";
 const DISCORD_FOOTER_MARK: char = '\u{2063}';
@@ -30,9 +34,9 @@ const DISCORD_ANSWER_COLOR: u32 = 0xf28c28;
 const SLACK_TS_PATTERN: &str = r"^[1-9][0-9]{9}\.[0-9]{6}$";
 
 const CHAT_HELP: &str = "\
-  chat slack get last N            up to the N newest reachable messages (1-100) of this Slack thread
+  chat slack get last N            the N newest messages (1-100) of this Slack thread
   chat slack threads [--since TS]  this Slack conversation's threads, newest activity first
-  chat slack get thread TS last N  up to the N newest reachable messages (1-100) of thread TS here
+  chat slack get thread TS last N  the N newest messages (1-100) of thread TS here
   chat slack import TS FILE_ID     import an image attached to a message in this thread
   chat slack canvas read TS FILE_ID  read Markdown from a Slack canvas attached to a message in this thread
   chat slack members               the people in this Slack conversation, with their ids and names
@@ -40,6 +44,7 @@ const CHAT_HELP: &str = "\
   chat slack message edit TS TEXT  replace the text of your message TS
   chat slack message delete TS     delete your message TS
   chat slack message permalink TS  a link to message TS in this conversation
+A Slack `get` sends at most 12 requests; if that misses any of the N newest, `incomplete` says which.
 Edit and delete work only on messages you posted in this conversation.
   chat discord get last N          up to the N newest messages (1-100) of this Discord conversation
 In a one-to-one direct message you need no mention and no `follow`.
@@ -97,7 +102,7 @@ enum SlackAction {
 
 #[derive(Subcommand)]
 enum SlackSelection {
-    /// Up to the COUNT newest reachable messages, 1-100
+    /// The COUNT newest messages, 1-100; `incomplete` in the output says if 12 requests missed any
     Last { count: u8 },
     /// Another thread of this conversation, named by its root timestamp
     Thread {
@@ -118,7 +123,7 @@ enum Action {
 
 #[derive(Subcommand)]
 enum Selection {
-    /// Up to the COUNT newest reachable messages, 1-100
+    /// The COUNT newest messages, 1-100
     Last { count: u8 },
 }
 
@@ -329,11 +334,18 @@ pub enum HistoryError {
     Unavailable,
     FailedPage,
     InvalidResponse,
+    NarrowGrant,
 }
 
 impl fmt::Display for HistoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::NarrowGrant => {
+                return write!(
+                    f,
+                    "this thread is longer than one page and the broker grant does not let this read reach its newest messages; nothing was returned. Ask the operator to allow the query field `oldest` on GET /api/conversations.replies and to set maxRequests, and maxInjections on its credential, to at least {SLACK_REQUESTS}. Until then `last 50` still reads a thread of up to about 200 messages"
+                );
+            }
             Self::InvalidCount => "N must be 1..100",
             Self::InvalidThread => "TS must be a Slack timestamp like 1760000000.000100",
             Self::MixedSelection => "list threads with since, or read one thread, not both",
@@ -359,6 +371,7 @@ impl Failure for HistoryError {
             Self::Unavailable => Code::new("history-unavailable"),
             Self::FailedPage => Code::new("page-failed"),
             Self::InvalidResponse => Code::new("invalid-response"),
+            Self::NarrowGrant => Code::new("grant-too-narrow"),
         }
     }
 }
@@ -375,7 +388,7 @@ pub struct SlackHistory;
 impl Capability for SlackHistory {
     type Provider = Chat;
     const NAME: &'static str = "slack.history.read";
-    const DESCRIPTION: &'static str = "Read the newest reachable Slack thread messages; beyond two pages of min(200, max(20, 4*N)) the tail is unreachable";
+    const DESCRIPTION: &'static str = "Read the newest N messages of the attested Slack thread in at most 12 requests; the output says so when that does not reach them";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = HistoryInput;
@@ -714,8 +727,38 @@ impl Capability for DiscordHistory {
 
 #[derive(Serialize)]
 struct History {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete: Option<Shortfall>,
     messages: Vec<Message>,
     truncated: bool,
+}
+
+enum Shortfall {
+    EndNotReached { reached: u64 },
+    OnlyNewest { held: usize, wanted: u8, from: u64 },
+}
+
+impl fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EndNotReached { reached } => write!(
+                f,
+                "the newest messages were not reached: after {REPLIES_READS} reads of this long thread the read got as far as {}. The messages here are older ones; newer ones exist and are not shown",
+                slack_ts(*reached)
+            ),
+            Self::OnlyNewest { held, wanted, from } => write!(
+                f,
+                "only the newest {held} of the {wanted} messages asked for were reached in {REPLIES_READS} reads of this long thread; others before {} are not shown",
+                slack_ts(*from)
+            ),
+        }
+    }
+}
+
+impl Serialize for Shortfall {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 #[derive(Serialize)]
@@ -794,6 +837,8 @@ struct SlackMessage {
 
 #[derive(Deserialize)]
 struct Recognition {
+    #[serde(default)]
+    latest_reply: Option<Box<RawValue>>,
     #[serde(default)]
     upload: Option<Box<RawValue>>,
     #[serde(default)]
@@ -932,6 +977,7 @@ fn read_discord(
     }
     messages.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
     Ok(History {
+        incomplete: None,
         messages,
         truncated,
     })
@@ -1004,6 +1050,15 @@ fn timestamp(ts: &str) -> Option<(u64, u64)> {
         seconds.parse().ok()?,
         fraction.parse::<u64>().ok()? * 10_u64.pow(9 - fraction.len() as u32),
     ))
+}
+
+fn micros(ts: &str) -> Option<u64> {
+    let (seconds, nanos) = timestamp(ts)?;
+    seconds.checked_mul(1_000_000)?.checked_add(nanos / 1000)
+}
+
+fn slack_ts(micros: u64) -> String {
+    format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
 
 fn canonical_ts(ts: &str) -> bool {
@@ -1158,6 +1213,222 @@ fn list_slack_threads(
     })
 }
 
+struct Reply {
+    message: Message,
+    footer_free: Option<(String, String)>,
+}
+
+struct Replies {
+    messages: BTreeMap<u64, Reply>,
+    more: bool,
+    latest: Option<u64>,
+    marked: bool,
+}
+
+impl Replies {
+    fn spacing(&self) -> Option<u64> {
+        let (first, last) = (self.messages.keys().next()?, self.messages.keys().last()?);
+        let gaps = u64::try_from(self.messages.len()).ok()?.checked_sub(1)?;
+        (last - first).checked_div(gaps)
+    }
+}
+
+/// The newest messages of an unbroken read: nothing in the thread between `after` and `through`
+/// went unseen, so two stretches that touch join without a gap.
+struct Stretch {
+    after: u64,
+    through: u64,
+    messages: BTreeMap<u64, Reply>,
+}
+
+impl Stretch {
+    fn new(after: u64, messages: BTreeMap<u64, Reply>) -> Self {
+        Self {
+            after,
+            through: messages.keys().last().copied().unwrap_or(after),
+            messages,
+        }
+    }
+
+    fn join(mut self, newer: Self) -> Self {
+        self.through = self.through.max(newer.through);
+        self.messages.extend(newer.messages);
+        self
+    }
+
+    fn keep_newest(&mut self, count: usize) {
+        while self.messages.len() > count {
+            self.messages.pop_first();
+        }
+    }
+
+    fn answers(&self, wanted: usize) -> bool {
+        self.after == 0 || self.messages.len() >= wanted
+    }
+}
+
+fn replies_page(
+    thread: Option<&str>,
+    limit: usize,
+    after: Option<u64>,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Replies, HistoryError> {
+    let mut query = match thread {
+        Some(thread) => format!("ts={thread}&limit={limit}"),
+        None => format!("limit={limit}"),
+    };
+    if let Some(after) = after {
+        query.push_str("&oldest=");
+        query.push_str(&slack_ts(after));
+    }
+    let uri = base
+        .join(&format!("/api/conversations.replies?{query}"))
+        .map_err(|_| HistoryError::InvalidResponse)?;
+    let mut refused = false;
+    let response = slack_page(uri, &mut |request| {
+        send(request).inspect_err(|error| {
+            refused = matches!(
+                error.code,
+                HttpErrorCode::Denied | HttpErrorCode::HostCallLimit
+            );
+        })
+    })
+    .map_err(|error| {
+        if refused && after.is_some() {
+            HistoryError::NarrowGrant
+        } else {
+            error
+        }
+    })?;
+    let page: Page =
+        serde_json::from_slice(&response.body).map_err(|_| HistoryError::InvalidResponse)?;
+    let page_messages = page
+        .messages
+        .map(|messages| {
+            messages
+                .into_iter()
+                .map(|raw| {
+                    let message: SlackMessage = serde_json::from_str(raw.get())
+                        .map_err(|_| HistoryError::InvalidResponse)?;
+                    Ok((message, serde_json::from_str::<Recognition>(raw.get()).ok()))
+                })
+                .collect::<Result<Vec<_>, HistoryError>>()
+        })
+        .transpose()?;
+    if !page.ok {
+        return Err(slack_failure(page.error.as_deref()));
+    }
+    let mut replies = Replies {
+        messages: BTreeMap::new(),
+        more: page.has_more,
+        latest: None,
+        marked: false,
+    };
+    for (message, recognition) in page_messages.ok_or(HistoryError::InvalidResponse)? {
+        let at = micros(&message.ts).ok_or(HistoryError::InvalidResponse)?;
+        let latest = recognition
+            .as_ref()
+            .and_then(|recognition| recognition.latest_reply.as_deref())
+            .and_then(|latest| serde_json::from_str::<String>(latest.get()).ok())
+            .and_then(|latest| micros(&latest));
+        replies.latest = replies.latest.max(latest);
+        let footer = recognition
+            .as_ref()
+            .and_then(|recognition| recognition.blocks.as_deref())
+            .and_then(marked_footer);
+        replies.marked |= footer.is_some();
+        // Slack repeats the thread's root in a page that starts after it.
+        if after.is_some_and(|after| at <= after) || replies.messages.contains_key(&at) {
+            continue;
+        }
+        let upload = recognition
+            .as_ref()
+            .and_then(|recognition| recognition.upload.as_deref())
+            .is_some_and(|upload| {
+                serde_json::from_str::<bool>(upload.get()).is_ok_and(|upload| upload)
+            });
+        let footer_free = footer
+            .filter(|_| upload)
+            .and_then(|footer| footer_free_text(&message, &footer))
+            .map(|answer| (message.user.clone(), message_text(answer)));
+        let message = Message {
+            id: bounded(&message.ts, 64),
+            time: bounded(&message.ts, 64),
+            author: bounded(&message.user, 256),
+            text: message_text(&message.text),
+            assets: message
+                .files
+                .into_iter()
+                .take(10)
+                .map(|file| Asset {
+                    id: bounded(&file.id, 256),
+                    name: bounded(&file.name, 256),
+                    mime: bounded(&file.mimetype, 128),
+                    size: file.size,
+                    available: false,
+                })
+                .collect(),
+        };
+        replies.messages.insert(
+            at,
+            Reply {
+                message,
+                footer_free,
+            },
+        );
+    }
+    if replies.more && replies.messages.is_empty() {
+        return Err(HistoryError::InvalidResponse);
+    }
+    Ok(replies)
+}
+
+/// Where the next page starts. Slack hands out the earliest messages after `oldest`, so the page
+/// that ends the thread must start within one page of its end: guess from the thread's own pace,
+/// then close in from both sides on the logarithm of the distance to the end, reading straight on
+/// every third time so that a short gap always closes.
+fn next_after(
+    behind: u64,
+    tail: Option<&Stretch>,
+    latest: Option<u64>,
+    spacing: u64,
+    aim: u64,
+    step: u32,
+) -> u64 {
+    fn between(near: u64, far: u64) -> u64 {
+        u64::try_from((u128::from(near) * u128::from(far)).isqrt()).unwrap_or(far)
+    }
+    if let Some(tail) = tail {
+        let after = match (step % 3, tail.messages.keys().last()) {
+            (2, _) => behind,
+            (_, None) => behind.midpoint(tail.after),
+            (0, Some(end)) => {
+                let held = u64::try_from(tail.messages.len()).unwrap_or(aim);
+                end.saturating_sub((end - tail.after).saturating_mul(aim) / held)
+            }
+            (_, Some(end)) => end.saturating_sub(between(end - tail.after, end - behind)),
+        };
+        return after.clamp(behind, tail.after - 1);
+    }
+    let reach = spacing.saturating_mul(aim).max(1);
+    match latest {
+        Some(latest) if latest.saturating_sub(behind) > reach => {
+            latest
+                - if step == 0 {
+                    reach
+                } else {
+                    between(reach, latest - behind)
+                }
+        }
+        Some(_) => behind,
+        None if step == 0 => behind,
+        None => behind
+            .saturating_add(reach.saturating_mul(4_u64.saturating_pow(step)))
+            .min(LAST_TS.max(behind)),
+    }
+}
+
 fn read_slack(
     count: u8,
     thread: Option<&str>,
@@ -1170,111 +1441,88 @@ fn read_slack(
     if count == 0 || count > MAX_COUNT {
         return Err(HistoryError::InvalidCount);
     }
-    let mut messages = Vec::new();
-    let mut cursor = None::<String>;
-    let mut truncated = false;
-    let mut candidates = Vec::new();
-    let mut marked = false;
-    let page_limit = (usize::from(count) * 4).clamp(20, 200);
-    for page_number in 0..2 {
-        let query = match thread {
-            Some(thread) => format!("ts={thread}&limit={page_limit}"),
-            None => format!("limit={page_limit}"),
+    let wanted = usize::from(count);
+    let limit = (wanted * 4).clamp(20, 200);
+    let aim = u64::try_from(wanted.midpoint(limit)).unwrap_or(u64::from(count));
+    let first = replies_page(thread, limit, None, base, send)?;
+    let mut marked = first.marked;
+    let mut latest = first.latest;
+    let mut spacing = first.spacing().unwrap_or(0);
+    let oldest = first.messages.keys().next().copied().unwrap_or(0);
+    let mut behind = Stretch::new(0, first.messages);
+    let mut tail = None::<Stretch>;
+    if !first.more {
+        tail = Some(std::mem::replace(
+            &mut behind,
+            Stretch::new(0, BTreeMap::new()),
+        ));
+    }
+    for step in 0..REPLIES_READS - 1 {
+        if tail.as_ref().is_some_and(|tail| tail.answers(wanted)) {
+            break;
+        }
+        let held = tail.as_ref().map_or(0, |tail| tail.messages.len());
+        behind.keep_newest(wanted - held);
+        let after = next_after(behind.through, tail.as_ref(), latest, spacing, aim, step);
+        let page = replies_page(thread, limit, Some(after), base, send)?;
+        marked |= page.marked;
+        latest = latest.max(page.latest);
+        spacing = page.spacing().unwrap_or(spacing);
+        let ended = !page.more;
+        let mut read = Stretch::new(after, page.messages);
+        if after <= behind.through {
+            let start = Stretch {
+                after: 0,
+                through: oldest.saturating_sub(1),
+                messages: BTreeMap::new(),
+            };
+            read = std::mem::replace(&mut behind, start).join(read);
+        }
+        tail = match tail {
+            Some(tail) if ended || read.through >= tail.after => Some(read.join(tail)),
+            None if ended => Some(read),
+            tail => {
+                behind = read;
+                tail
+            }
         };
-        let mut uri = base
-            .join(&format!("/api/conversations.replies?{query}"))
-            .map_err(|_| HistoryError::InvalidResponse)?;
-        if let Some(ref cursor) = cursor {
-            push_cursor(&mut uri, cursor)?;
+        if let Some(tail) = &mut tail {
+            tail.keep_newest(wanted);
         }
-        let response = slack_page(uri, send)?;
-        let page: Page =
-            serde_json::from_slice(&response.body).map_err(|_| HistoryError::InvalidResponse)?;
-        let page_messages = page
-            .messages
-            .map(|messages| {
-                messages
-                    .into_iter()
-                    .map(|raw| {
-                        let message: SlackMessage = serde_json::from_str(raw.get())
-                            .map_err(|_| HistoryError::InvalidResponse)?;
-                        Ok((message, serde_json::from_str::<Recognition>(raw.get()).ok()))
-                    })
-                    .collect::<Result<Vec<_>, HistoryError>>()
-            })
-            .transpose()?;
-        if !page.ok {
-            return Err(slack_failure(page.error.as_deref()));
-        }
-        let page_messages = page_messages.ok_or(HistoryError::InvalidResponse)?;
-        let length = page_messages.len();
-        for (message, recognition) in page_messages {
-            if timestamp(&message.ts).is_none() {
-                return Err(HistoryError::InvalidResponse);
-            }
-            let upload = recognition
-                .as_ref()
-                .and_then(|recognition| recognition.upload.as_deref())
-                .is_some_and(|upload| {
-                    serde_json::from_str::<bool>(upload.get()).is_ok_and(|upload| upload)
-                });
-            let footer = recognition
-                .as_ref()
-                .and_then(|recognition| recognition.blocks.as_deref())
-                .and_then(marked_footer);
-            marked |= footer.is_some();
-            if messages.iter().any(|seen: &Message| seen.id == message.ts) {
-                continue;
-            }
-            let candidate = footer
-                .filter(|_| upload)
-                .and_then(|footer| footer_free_text(&message, &footer))
-                .map(|answer| (message.user.clone(), message_text(answer)));
-            messages.push(Message {
-                id: bounded(&message.ts, 64),
-                time: bounded(&message.ts, 64),
-                author: bounded(&message.user, 256),
-                text: message_text(&message.text),
-                assets: message
-                    .files
-                    .into_iter()
-                    .take(10)
-                    .map(|file| Asset {
-                        id: bounded(&file.id, 256),
-                        name: bounded(&file.name, 256),
-                        mime: bounded(&file.mimetype, 128),
-                        size: file.size,
-                        available: false,
-                    })
-                    .collect(),
-            });
-            candidates.push(candidate);
-        }
-        if !page.has_more {
-            break;
-        }
-        if page_number == 1 {
-            break;
-        }
-        cursor = Some(next_cursor(page.response_metadata, length)?);
     }
-    let mut messages: Vec<_> = messages.into_iter().zip(candidates).collect();
-    messages.sort_by_key(|(message, _)| timestamp(&message.time));
-    if messages.len() > count as usize {
-        messages.drain(..messages.len() - count as usize);
-        truncated = true;
-    }
+    let (mut read, incomplete) = match tail {
+        Some(tail) if tail.answers(wanted) => (tail, None),
+        Some(tail) if !tail.messages.is_empty() => {
+            let shortfall = Shortfall::OnlyNewest {
+                held: tail.messages.len(),
+                wanted: count,
+                from: tail.messages.keys().next().copied().unwrap_or(tail.after),
+            };
+            (tail, Some(shortfall))
+        }
+        _ => {
+            let reached = behind.through;
+            (behind, Some(Shortfall::EndNotReached { reached }))
+        }
+    };
+    read.keep_newest(wanted);
+    let truncated = read.messages.keys().next().is_some_and(|at| *at > oldest);
     if marked && let Some(bot) = slack_bot_user(base, send) {
-        for (message, candidate) in &mut messages {
-            if let Some((user, answer)) = candidate.take()
+        for reply in read.messages.values_mut() {
+            if let Some((user, answer)) = reply.footer_free.take()
                 && user == bot
             {
-                message.text = answer;
+                reply.message.text = answer;
             }
         }
     }
     Ok(History {
-        messages: messages.into_iter().map(|(message, _)| message).collect(),
+        incomplete,
+        messages: read
+            .messages
+            .into_values()
+            .map(|reply| reply.message)
+            .collect(),
         truncated,
     })
 }
@@ -1400,11 +1648,334 @@ mod tests {
                 [
                     format!("https://slack.com/api/conversations.replies?limit={limit}"),
                     format!(
-                        "https://slack.com/api/conversations.replies?limit={limit}&cursor=next"
+                        "https://slack.com/api/conversations.replies?limit={limit}&oldest=1760000000.000001"
                     ),
                 ]
             );
         }
+    }
+
+    const THREAD_START: u64 = 1_760_000_000_000_100;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Pace {
+        Steady,
+        Bursts,
+        IdleThenBusy,
+        BusyThenIdle,
+    }
+
+    fn thread(length: u64, pace: Pace) -> Vec<u64> {
+        const SECOND: u64 = 1_000_000;
+        let mut at = THREAD_START;
+        (0..length)
+            .map(|index| {
+                let sent = at;
+                let busy = (index * 7919 % 23 + 1) * SECOND;
+                let idle = (index * 104_729 % 5000 + 600) * SECOND;
+                at += match pace {
+                    Pace::Steady => 60 * SECOND,
+                    Pace::Bursts if index % 30 == 29 => 20 * idle,
+                    Pace::Bursts => busy,
+                    Pace::IdleThenBusy if index < length / 2 => idle,
+                    Pace::BusyThenIdle if index >= length / 2 => idle,
+                    Pace::IdleThenBusy | Pace::BusyThenIdle => busy,
+                };
+                sent
+            })
+            .collect()
+    }
+
+    fn slack_replies(thread: &[u64], uri: &str, latest_reply: bool) -> Result<Response, HttpError> {
+        let (_, query) = uri.split_once("/conversations.replies?").expect("replies");
+        let mut limit = 0;
+        let mut oldest = 0;
+        for field in query.split('&') {
+            match field.split_once('=').expect("query field") {
+                ("limit", value) => limit = value.parse().expect("limit"),
+                ("oldest", value) => {
+                    assert!(canonical_ts(value), "{value}");
+                    oldest = micros(value).expect("oldest");
+                }
+                other => panic!("unexpected query field {other:?}"),
+            }
+        }
+        let mut root = json!({"ts":slack_ts(thread[0]),"user":"U1","text":"0"});
+        if latest_reply {
+            root["latest_reply"] = json!(slack_ts(*thread.last().expect("thread")));
+        }
+        let start = thread.partition_point(|at| *at <= oldest).max(1);
+        let end = (start + limit - 1).min(thread.len());
+        let messages: Vec<_> = std::iter::once(root)
+            .chain((start..end).map(
+                |index| json!({"ts":slack_ts(thread[index]),"user":"U1","text":index.to_string()}),
+            ))
+            .collect();
+        response(
+            200,
+            json!({"ok":true,"has_more":end < thread.len(),"messages":messages,
+                "response_metadata":{"next_cursor":if end < thread.len() { "next" } else { "" }}}),
+        )
+    }
+
+    fn positions(history: &History) -> Vec<usize> {
+        history
+            .messages
+            .iter()
+            .map(|message| message.text.parse().expect("position"))
+            .collect()
+    }
+
+    const PACES: [Pace; 4] = [
+        Pace::Steady,
+        Pace::Bursts,
+        Pace::IdleThenBusy,
+        Pace::BusyThenIdle,
+    ];
+
+    #[test]
+    fn native_slack_get_last_returns_the_newest_messages_of_threads_of_every_length() {
+        for (length, pace, count) in [12_u64, 45, 450, 5000]
+            .into_iter()
+            .flat_map(|length| PACES.map(|pace| (length, pace)))
+            .flat_map(|(length, pace)| [1, 5, 100].map(|count| (length, pace, count)))
+        {
+            let messages = thread(length, pace);
+            let mut calls = Vec::new();
+            let result = read_slack(count, None, &SLACK, &mut |request| {
+                calls.push(request.uri.clone());
+                slack_replies(&messages, &request.uri, true)
+            })
+            .expect("history");
+            let case = format!("last {count} of {length}, {pace:?}: {calls:#?}");
+            assert!(result.incomplete.is_none(), "{case}");
+            let first = messages.len().saturating_sub(count.into());
+            assert_eq!(
+                positions(&result),
+                (first..messages.len()).collect::<Vec<_>>(),
+                "{case}"
+            );
+            assert_eq!(result.truncated, first > 0, "{case}");
+            assert!(!calls[0].contains("oldest"), "{case}");
+            assert!(calls[1..].iter().all(|uri| uri.contains("&oldest=")));
+            assert!(calls.len() <= REPLIES_READS as usize, "{case}");
+            if length == 12 {
+                assert_eq!(calls.len(), 1, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_slack_get_last_without_latest_reply_never_passes_old_messages_off_as_new() {
+        let mut missed = 0;
+        for (length, pace, count) in [12_u64, 45, 450, 5000]
+            .into_iter()
+            .flat_map(|length| PACES.map(|pace| (length, pace)))
+            .flat_map(|(length, pace)| [5, 100].map(|count| (length, pace, count)))
+        {
+            let messages = thread(length, pace);
+            let mut calls = 0;
+            let result = read_slack(count, None, &SLACK, &mut |request| {
+                calls += 1;
+                slack_replies(&messages, &request.uri, false)
+            })
+            .expect("history");
+            let case = format!("last {count} of {length}, {pace:?}");
+            let read = positions(&result);
+            assert!(calls <= REPLIES_READS, "{case}");
+            assert!(read.is_sorted_by(|a, b| a + 1 == *b), "{case}: {read:?}");
+            let newest = read.last() == Some(&(messages.len() - 1));
+            match &result.incomplete {
+                None => {
+                    assert!(newest, "{case}: {read:?}");
+                    assert_eq!(read.len(), messages.len().min(count.into()), "{case}");
+                }
+                Some(Shortfall::OnlyNewest { held, wanted, from }) => {
+                    missed += 1;
+                    assert!(newest && read.len() < count.into(), "{case}: {read:?}");
+                    assert_eq!((*held, *wanted), (read.len(), count), "{case}");
+                    assert_eq!(*from, messages[read[0]], "{case}");
+                }
+                Some(Shortfall::EndNotReached { reached }) => {
+                    missed += 1;
+                    assert!(!newest, "{case}: {read:?}");
+                    assert_eq!(Some(*reached), micros(&result.messages[read.len() - 1].id));
+                }
+            }
+            if length <= 45 {
+                assert!(result.incomplete.is_none(), "{case}");
+            }
+        }
+        assert!(missed > 0, "no thread outran the request bound");
+    }
+
+    #[test]
+    fn native_slack_shortfall_leads_the_output_and_says_how_far_the_read_got() {
+        let mut next = THREAD_START;
+        let endless = read_slack(1, None, &SLACK, &mut |_| {
+            next += 1;
+            response(
+                200,
+                json!({"ok":true,"has_more":true,"messages":[{"ts":slack_ts(next),"text":"older"}]}),
+            )
+        });
+        assert!(matches!(endless, Err(HistoryError::InvalidResponse)));
+        let mut calls = 0;
+        let result = read_slack(1, None, &SLACK, &mut |request| {
+            calls += 1;
+            let oldest = request
+                .uri
+                .split_once("oldest=")
+                .map_or(THREAD_START, |(_, oldest)| micros(oldest).expect("oldest"));
+            response(
+                200,
+                json!({"ok":true,"has_more":true,"messages":[{"ts":slack_ts(oldest + 1),"text":"older"}]}),
+            )
+        })
+        .expect("bounded read");
+        assert_eq!(calls, REPLIES_READS);
+        let reached = &result.messages[0].id;
+        assert_eq!(
+            serde_json::to_string(&result).expect("output"),
+            format!(
+                r#"{{"incomplete":"the newest messages were not reached: after 11 reads of this long thread the read got as far as {reached}. The messages here are older ones; newer ones exist and are not shown","messages":[{{"id":"{reached}","author":"","time":"{reached}","text":"older","assets":[]}}],"truncated":true}}"#
+            )
+        );
+        assert_eq!(
+            Shortfall::OnlyNewest {
+                held: 3,
+                wanted: 5,
+                from: THREAD_START
+            }
+            .to_string(),
+            "only the newest 3 of the 5 messages asked for were reached in 11 reads of this long thread; others before 1760000000.000100 are not shown"
+        );
+    }
+
+    #[test]
+    fn native_slack_thread_growing_between_pages_neither_repeats_nor_drops_a_message() {
+        for (length, pace, count) in [18_u64, 45, 450, 5000]
+            .into_iter()
+            .flat_map(|length| PACES.map(|pace| (length, pace)))
+            .flat_map(|(length, pace)| [5, 100].map(|count| (length, pace, count)))
+        {
+            for growth in [1, 3, 10] {
+                let mut messages = thread(length, pace);
+                let mut calls = 0;
+                let result = read_slack(count, None, &SLACK, &mut |request| {
+                    calls += 1;
+                    let page = slack_replies(&messages, &request.uri, true);
+                    let end = messages[messages.len() - 1];
+                    messages.extend((1..=growth).map(|n| end + n * 2_000_000));
+                    page
+                })
+                .expect("history");
+                let case = format!("last {count} of {length} growing by {growth}, {pace:?}");
+                assert!(calls <= REPLIES_READS, "{case}");
+                assert!(result.incomplete.is_none(), "{case}");
+                let read = positions(&result);
+                assert_eq!(
+                    read.len(),
+                    (messages.len() - growth as usize).min(count.into()),
+                    "{case}: {read:?}"
+                );
+                assert!(read.is_sorted_by(|a, b| a + 1 == *b), "{case}: {read:?}");
+                assert!(
+                    read[read.len() - 1] >= usize::try_from(length).expect("length") - 1,
+                    "{case}: {read:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_slack_short_pages_still_join_up_to_the_newest_messages() {
+        let messages = thread(200, Pace::Bursts);
+        let mut calls = 0;
+        let result = read_slack(100, None, &SLACK, &mut |request| {
+            calls += 1;
+            slack_replies(
+                &messages,
+                &request.uri.replace("limit=200", "limit=40"),
+                true,
+            )
+        })
+        .expect("history");
+        assert!(calls <= REPLIES_READS);
+        assert!(result.incomplete.is_none());
+        assert_eq!(positions(&result), (100..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn native_slack_wrong_latest_reply_does_not_mislead_the_read() {
+        let messages = thread(450, Pace::Steady);
+        let end = messages[449];
+        for hint in [THREAD_START, messages[100], end + 3_600_000_000] {
+            let result = read_slack(5, None, &SLACK, &mut |request| {
+                let page = slack_replies(&messages, &request.uri, true)?;
+                let body = String::from_utf8(page.body).expect("page").replace(
+                    &format!(r#""latest_reply":"{}""#, slack_ts(end)),
+                    &format!(r#""latest_reply":"{}""#, slack_ts(hint)),
+                );
+                assert!(body.contains(&slack_ts(hint)));
+                Ok(Response {
+                    status: 200,
+                    headers: vec![],
+                    body: body.into_bytes(),
+                })
+            })
+            .expect("history");
+            let read = positions(&result);
+            assert!(read.is_sorted_by(|a, b| a + 1 == *b), "{read:?}");
+            assert!(
+                result.incomplete.is_some() || read == [445, 446, 447, 448, 449],
+                "{hint}: {read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_slack_long_thread_under_the_old_grant_names_the_missing_field_and_counts() {
+        let messages = thread(45, Pace::Steady);
+        for code in [HttpErrorCode::Denied, HttpErrorCode::HostCallLimit] {
+            let mut calls = 0;
+            let refused = read_slack(5, None, &SLACK, &mut |request| {
+                calls += 1;
+                if request.uri.contains("oldest") {
+                    Err(HttpError {
+                        code,
+                        message: "no request template matched".into(),
+                    })
+                } else {
+                    slack_replies(&messages, &request.uri, true)
+                }
+            });
+            let Err(error) = refused else {
+                panic!("old messages passed off as the newest");
+            };
+            assert_eq!((error, calls), (HistoryError::NarrowGrant, 2));
+        }
+        assert_eq!(
+            HistoryError::NarrowGrant.code(),
+            Code::new("grant-too-narrow")
+        );
+        let message = HistoryError::NarrowGrant.to_string();
+        for named in [
+            "`oldest`",
+            "/api/conversations.replies",
+            "maxRequests",
+            "maxInjections",
+            "at least 12",
+        ] {
+            assert!(message.contains(named), "{message}");
+        }
+        let first = read_slack(5, None, &SLACK, &mut |_| {
+            Err(HttpError {
+                code: HttpErrorCode::Denied,
+                message: "no request template matched".into(),
+            })
+        });
+        assert!(matches!(first, Err(HistoryError::Transport)));
     }
 
     #[test]
@@ -1452,7 +2023,7 @@ mod tests {
     }
 
     #[test]
-    fn native_slack_repeated_root_keeps_latest_seen_messages() {
+    fn native_slack_repeated_root_keeps_the_newest_messages() {
         let mut calls = Vec::new();
         let result = read_slack(2, None, &SLACK, &mut |request| {
             calls.push(request.uri);
@@ -1473,7 +2044,7 @@ mod tests {
             calls,
             [
                 "https://slack.com/api/conversations.replies?limit=20",
-                "https://slack.com/api/conversations.replies?limit=20&cursor=next",
+                "https://slack.com/api/conversations.replies?limit=20&oldest=1760000000.000002",
             ]
         );
         assert_eq!(
@@ -1514,12 +2085,12 @@ mod tests {
             calls.push(request.uri);
             if calls.len() == 1 {
                 response(200, json!({"ok":true,"has_more":true,"response_metadata":{"next_cursor":"abc=12"},"messages":[
-                    {"ts":"1760000000.000002","user":"U2","text":"second"}
+                    {"ts":"1760000000.000002","user":"U2","text":"second"},
+                    {"ts":"1760000000.000001","user":"U1","text":"first"}
                 ]}))
             } else {
-                response(200, json!({"ok":true,"has_more":true,"messages":[
-                    {"ts":"1760000000.000003","user":"U3","text":"third","files":[{"id":"F1","name":"photo","mimetype":"image/png"}]},
-                    {"ts":"1760000000.000001","user":"U1","text":"first"}
+                response(200, json!({"ok":true,"messages":[
+                    {"ts":"1760000000.000003","user":"U3","text":"third","files":[{"id":"F1","name":"photo","mimetype":"image/png"}]}
                 ]}))
             }
         }).expect("two pages");
@@ -1527,7 +2098,7 @@ mod tests {
             calls,
             [
                 "https://slack.com/api/conversations.replies?limit=20",
-                "https://slack.com/api/conversations.replies?limit=20&cursor=abc%3D12",
+                "https://slack.com/api/conversations.replies?limit=20&oldest=1760000000.000002",
             ]
         );
         assert_eq!(
@@ -2329,7 +2900,7 @@ mod tests {
             } else {
                 let mut marked = reply(BOT, true, &format!("Synthetic answer. {FOOTER}"), marked());
                 marked["ts"] = json!("1760000000.000002");
-                response(200, json!({"ok":true,"has_more":true,"messages":[marked]}))
+                response(200, json!({"ok":true,"messages":[marked]}))
             }
         })
         .expect("two pages");
@@ -2337,7 +2908,7 @@ mod tests {
             calls,
             [
                 "https://slack.com/api/conversations.replies?limit=20",
-                "https://slack.com/api/conversations.replies?limit=20&cursor=next",
+                "https://slack.com/api/conversations.replies?limit=20&oldest=1760000000.000001",
                 AUTH_TEST,
             ]
         );
@@ -2692,7 +3263,7 @@ mod tests {
                     {"ts":"1760000000.000002","user":"U2","text":"older"}
                 ]}))
             } else {
-                response(200, json!({"ok":true,"has_more":true,"messages":[
+                response(200, json!({"ok":true,"messages":[
                     {"ts":"1760000000.000001","user":"root","text":"root"},
                     {"ts":"1760000000.000003","user":"U3","text":"newer"},
                     {"ts":"1760000000.000004","user":"U4","text":"newest"}
@@ -2704,7 +3275,7 @@ mod tests {
             calls,
             [
                 "https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=20",
-                "https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=20&cursor=a%3Db",
+                "https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=20&oldest=1760000000.000002",
             ]
         );
         assert_eq!(

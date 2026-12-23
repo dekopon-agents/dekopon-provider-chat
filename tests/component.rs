@@ -8,7 +8,9 @@ mod slack_trailer;
 use dekopon_chat_provider::Chat;
 use dekopon_provider_sdk::provider::{Provider, Response};
 use dekopon_provider_sdk::{CommandRunOutcome, EffectKind, RiskLevel, provider};
-use dekopon_provider_sdk_testkit::{Harness, HttpScript, Native, conformance};
+use dekopon_provider_sdk_testkit::{
+    ChatSlot, Harness, HarnessError, HttpScript, Native, RequestTemplate, conformance,
+};
 use serde_json::{Value, json};
 
 fn component() -> std::path::PathBuf {
@@ -348,7 +350,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
         "  chat slack threads [--since TS]  this Slack conversation's threads, newest activity first\n"
     ));
     assert!(root.contains(
-        "  chat slack get thread TS last N  up to the N newest reachable messages (1-100) of thread TS here\n"
+        "  chat slack get thread TS last N  the N newest messages (1-100) of thread TS here\n"
     ));
     assert_eq!(root, help(&["--help"]));
     assert!(root.lines().any(|line| {
@@ -364,6 +366,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert!(root.contains(
         "To mention someone in Slack, write `<@ID>` using the asker's own Slack mention of that person in this conversation or one unambiguous `chat slack members` match. If neither identifies them, ask the asker to @-mention them. Never take an id from your own earlier replies, and never make one up."
     ));
+    assert!(root.contains("if that misses any of the N newest, `incomplete` says which"));
     assert!(root.len() < 2048, "{} bytes", root.len());
     assert!(!root.contains("<@U") && !root.contains("<@W"));
     for (words, verb) in [
@@ -536,5 +539,40 @@ fn component_slack_members_over_budget_is_a_typed_failure_with_no_partial_roster
         .call("chat.slack.members.read", json!({"channel":"C1"}))?;
     assert_ne!(refused.status, 0);
     assert!(refused.http_calls.is_empty());
+    Ok(())
+}
+
+#[test]
+fn component_refused_second_read_fails_the_call_without_output()
+-> Result<(), Box<dyn std::error::Error>> {
+    let read = |more: bool| -> Result<_, Box<dyn std::error::Error>> {
+        let template: RequestTemplate = serde_json::from_value(json!({
+            "method":"GET","path":"/api/conversations.replies",
+            "query":{"pinned":{"channel":"conversation.id","ts":"conversation.thread"},
+                "allowed":["limit","cursor"]}
+        }))?;
+        let run = Harness::<Chat>::get(component())
+            .template(template)
+            .chat_slot(ChatSlot::ConversationId, "Cclaim")
+            .chat_slot(ChatSlot::ConversationThread, "1760000000.000001")
+            .http(HttpScript::new(
+                "localhost",
+                "GET",
+                response(json!({"ok":true,"has_more":more,"messages":[
+                    {"ts":"1760000000.000001","user":"Uraw","text":"old"}
+                ]})),
+            ));
+        let origin = run.origin().expect("script origin").to_owned();
+        Ok(run
+            .settings(json!({"slackBaseUrl": origin}))
+            .call("chat.slack.history.read", json!({"count":1})))
+    };
+    let short = read(false)??;
+    assert_eq!(short.status, 0, "{}", short.stderr);
+    assert_eq!(short.http_calls.len(), 1);
+    let Err(HarnessError::Invocation(refused)) = read(true)? else {
+        panic!("one page of a longer thread is not its newest messages");
+    };
+    assert_eq!(refused.http_calls.len(), 1);
     Ok(())
 }
