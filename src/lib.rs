@@ -12,6 +12,7 @@ use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
 
@@ -24,6 +25,8 @@ const THREAD_PAGE: usize = 100;
 const THREAD_PAGES: usize = 3;
 const FOOTER_CHEVRON: &str = "\u{203a} ";
 const FOOTER_MARKER: &str = "dekopon-footer:";
+const DISCORD_FOOTER_MARK: char = '\u{2063}';
+const DISCORD_ANSWER_COLOR: u32 = 0xf28c28;
 const SLACK_TS_PATTERN: &str = r"^[1-9][0-9]{9}\.[0-9]{6}$";
 
 const CHAT_HELP: &str = "\
@@ -824,11 +827,21 @@ struct DiscordMessage {
     author: DiscordAuthor,
     #[serde(default)]
     attachments: Vec<DiscordAttachment>,
+    #[serde(default)]
+    embeds: Vec<DiscordEmbed>,
 }
 
 #[derive(Deserialize)]
 struct DiscordAuthor {
     id: String,
+    #[serde(default)]
+    bot: bool,
+}
+
+#[derive(Deserialize)]
+struct DiscordEmbed {
+    color: Option<u32>,
+    description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -890,7 +903,7 @@ fn read_discord(
                 id: bounded(&message.id, 64),
                 author: bounded(&message.author.id, 256),
                 time: bounded(&message.timestamp, 64),
-                text: message_text(&message.content),
+                text: message_text(&discord_text(&message)),
                 assets: message
                     .attachments
                     .into_iter()
@@ -922,6 +935,39 @@ fn read_discord(
         messages,
         truncated,
     })
+}
+
+fn discord_text(message: &DiscordMessage) -> Cow<'_, str> {
+    if !message.author.bot {
+        return Cow::Borrowed(&message.content);
+    }
+    if !message.content.is_empty() {
+        return Cow::Borrowed(without_discord_footer(&message.content));
+    }
+    let answers: Vec<&str> = message
+        .embeds
+        .iter()
+        .filter(|embed| embed.color == Some(DISCORD_ANSWER_COLOR))
+        .filter_map(|embed| embed.description.as_deref())
+        .collect();
+    Cow::Owned(answers.join("\n\n"))
+}
+
+fn without_discord_footer(content: &str) -> &str {
+    let Some((answer, line)) = content
+        .rsplit_once("\n\n-# ")
+        .or_else(|| content.strip_prefix("-# ").map(|line| ("", line)))
+    else {
+        return content;
+    };
+    let custom = line
+        .strip_prefix(DISCORD_FOOTER_MARK)
+        .is_some_and(|rest| rest.ends_with(DISCORD_FOOTER_MARK));
+    if !line.contains(['\r', '\n']) && (custom || is_footer_line(line)) {
+        answer
+    } else {
+        content
+    }
 }
 
 fn history_http_error(error: HttpError) -> HistoryError {
@@ -1641,6 +1687,143 @@ mod tests {
             )
         );
         assert!(!result.truncated);
+    }
+
+    fn discord_texts(newest_first: &[serde_json::Value]) -> Vec<String> {
+        let page: Vec<_> = newest_first
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                let id = (newest_first.len() - index).to_string();
+                let mut message = message.clone();
+                message["id"] = json!(id);
+                message["timestamp"] = json!(id);
+                message
+            })
+            .collect();
+        read_discord(100, &DISCORD, &mut |_| response(200, json!(page)))
+            .expect("history")
+            .messages
+            .into_iter()
+            .rev()
+            .map(|message| message.text)
+            .collect()
+    }
+
+    fn discord_content(bot: bool, content: &str) -> serde_json::Value {
+        json!({"author":{"id":"1","bot":bot},"content":content})
+    }
+
+    #[test]
+    fn native_discord_drops_the_gateway_footer_from_a_bots_short_answer() {
+        for (content, answer) in [
+            ("answer\n\n-# model-a · 1 step · 7 s", "answer"),
+            (
+                "one\n\ntwo\n\n-# model-a + model-b · 3 steps · 12 s",
+                "one\n\ntwo",
+            ),
+            ("-# model-a · 1 step · 7 s", ""),
+            ("answer\n\n-# \u{2063}any words at all\u{2063}", "answer"),
+            ("-# \u{2063}any words at all\u{2063}", ""),
+            (
+                "said\n\n-# model-a · 1 step · 7 s\n\n-# model-b · 2 steps · 9 s",
+                "said\n\n-# model-a · 1 step · 7 s",
+            ),
+        ] {
+            assert_eq!(discord_texts(&[discord_content(true, content)]), [answer]);
+        }
+    }
+
+    #[test]
+    fn native_discord_keeps_a_bots_last_line_that_is_not_the_gateway_footer() {
+        for content in [
+            "answer",
+            "answer\n\n-# a conclusion",
+            "answer\n-# model-a · 1 step · 7 s",
+            "answer\n\nmodel-a · 1 step · 7 s",
+            "answer\n\n-# model-a · 1 steps · 7 s",
+            "answer\n\n-# model-a · 1 step · 7 s\nmore",
+            "answer\n\n-# note\nmodel-a · 1 step · 7 s",
+            "answer\n\n-# \u{2063}",
+            "answer\n\n-# \u{2063}not closed",
+            "answer\n\n-# \u{2063}first\nsecond\u{2063}",
+        ] {
+            assert_eq!(discord_texts(&[discord_content(true, content)]), [content]);
+        }
+    }
+
+    #[test]
+    fn native_discord_returns_a_persons_lookalike_untouched() {
+        for content in [
+            "answer\n\n-# model-a · 1 step · 7 s",
+            "answer\n\n-# \u{2063}any words at all\u{2063}",
+        ] {
+            assert_eq!(
+                discord_texts(&[
+                    discord_content(false, content),
+                    json!({"author":{"id":"1"},"content":content}),
+                ]),
+                [content, content]
+            );
+        }
+        assert_eq!(
+            discord_texts(&[json!({
+                "author":{"id":"1"}, "content":"",
+                "embeds":[{"color":0xf28c28,"description":"card"}]
+            })]),
+            [""]
+        );
+    }
+
+    #[test]
+    fn native_discord_returns_a_long_answer_from_its_embeds_without_footer_or_steps() {
+        let long = "é".repeat(4096);
+        let last = "the end\n\n-# model-a · 1 step · 7 s";
+        assert_eq!(
+            discord_texts(&[
+                json!({
+                    "author":{"id":"1","bot":true}, "content":"",
+                    "embeds":[{
+                        "color":0xf28c28, "description":last,
+                        "fields":[{"name":"Steps","value":"search ok"}],
+                        "footer":{"text":"model-a · 2 steps · 30 s"}
+                    }]
+                }),
+                json!({
+                    "author":{"id":"1","bot":true}, "content":"",
+                    "embeds":[{"color":0xf28c28,"description":long}]
+                }),
+            ]),
+            [last, &long]
+        );
+    }
+
+    #[test]
+    fn native_discord_leaves_out_embeds_that_are_not_a_finished_answer() {
+        assert_eq!(
+            discord_texts(&[
+                json!({
+                    "author":{"id":"1","bot":true}, "content":"",
+                    "embeds":[{"description":"…partial","footer":{"text":"3 s"}}]
+                }),
+                json!({
+                    "author":{"id":"1","bot":true}, "content":"",
+                    "embeds":[{"color":1,"description":"another card"},{"color":0xf28c28}]
+                }),
+                json!({
+                    "author":{"id":"1","bot":true}, "content":"see the link",
+                    "embeds":[{"color":0xf28c28,"description":"preview"}]
+                }),
+            ]),
+            ["", "", "see the link"]
+        );
+    }
+
+    #[test]
+    fn native_discord_strips_before_bounding_so_truncation_cannot_hide_the_footer() {
+        let answer = "é".repeat(4096);
+        let content = format!("{answer}\n\n-# model-a · 1 step · 7 s");
+        assert_eq!(discord_texts(&[discord_content(true, &content)]), [answer]);
     }
 
     #[test]
