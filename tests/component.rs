@@ -576,3 +576,43 @@ fn component_refused_second_read_fails_the_call_without_output()
     assert_eq!(refused.http_calls.len(), 1);
     Ok(())
 }
+
+#[test]
+fn native_slack_later_reads_add_only_oldest_and_send_no_credential() {
+    for (capability, input, thread) in [
+        ("chat.slack.history.read", json!({"count":1}), ""),
+        (
+            "chat.slack.threads.read",
+            json!({"thread":{"ts":"1760000000.000001","count":1}}),
+            "ts=1760000000.000001&",
+        ),
+    ] {
+        let native = Native::<Chat>::new().http(HttpScript::new(
+            "slack.com",
+            "GET",
+            response(json!({"ok":true,"has_more":true,"messages":[
+                {"ts":"1760000000.000001","user":"Uraw","text":"root"},
+                {"ts":"1760000000.000002","user":"Uraw","text":"old"}
+            ]})),
+        ));
+        let read = native.call(capability, &input.to_string());
+        assert_ne!(read.status, 0, "a page that never advances is not the end");
+        assert!(read.stdout.is_empty());
+        let sent = native.requests();
+        assert_eq!(
+            sent.iter()
+                .map(|request| request.uri.clone())
+                .collect::<Vec<_>>(),
+            ["", "&oldest=1760000000.000002"].map(|oldest| format!(
+                "https://slack.com/api/conversations.replies?{thread}limit=20{oldest}"
+            ))
+        );
+        assert!(sent.iter().all(|request| {
+            request.method == "GET"
+                && request
+                    .headers
+                    .iter()
+                    .all(|h| !h.name.eq_ignore_ascii_case("authorization"))
+        }));
+    }
+}

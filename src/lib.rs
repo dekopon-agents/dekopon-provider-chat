@@ -1233,8 +1233,8 @@ impl Replies {
     }
 }
 
-/// The newest messages of an unbroken read: nothing in the thread between `after` and `through`
-/// went unseen, so two stretches that touch join without a gap.
+/// An unbroken read: `messages` holds every message of the thread after `after` up to `through`,
+/// so two stretches that touch join without a gap.
 struct Stretch {
     after: u64,
     through: u64,
@@ -1250,15 +1250,18 @@ impl Stretch {
         }
     }
 
-    fn join(mut self, newer: Self) -> Self {
-        self.through = self.through.max(newer.through);
-        self.messages.extend(newer.messages);
+    fn join(mut self, mut beyond: Self) -> Self {
+        self.messages
+            .append(&mut beyond.messages.split_off(&(self.through + 1)));
+        self.through = self.through.max(beyond.through);
         self
     }
 
     fn keep_newest(&mut self, count: usize) {
         while self.messages.len() > count {
-            self.messages.pop_first();
+            if let Some((dropped, _)) = self.messages.pop_first() {
+                self.after = dropped;
+            }
         }
     }
 
@@ -1451,6 +1454,7 @@ fn read_slack(
     let oldest = first.messages.keys().next().copied().unwrap_or(0);
     let mut behind = Stretch::new(0, first.messages);
     let mut tail = None::<Stretch>;
+    let mut grown = false;
     if !first.more {
         tail = Some(std::mem::replace(
             &mut behind,
@@ -1463,9 +1467,14 @@ fn read_slack(
         }
         let held = tail.as_ref().map_or(0, |tail| tail.messages.len());
         behind.keep_newest(wanted - held);
-        let after = next_after(behind.through, tail.as_ref(), latest, spacing, aim, step);
+        let after = if grown && tail.is_none() {
+            behind.through
+        } else {
+            next_after(behind.through, tail.as_ref(), latest, spacing, aim, step)
+        };
         let page = replies_page(thread, limit, Some(after), base, send)?;
         marked |= page.marked;
+        let newer = page.latest > latest;
         latest = latest.max(page.latest);
         spacing = page.spacing().unwrap_or(spacing);
         let ended = !page.more;
@@ -1478,9 +1487,22 @@ fn read_slack(
             };
             read = std::mem::replace(&mut behind, start).join(read);
         }
+        grown = !ended
+            && (grown
+                || tail
+                    .as_ref()
+                    .is_some_and(|tail| newer || read.through >= tail.through));
         tail = match tail {
-            Some(tail) if ended || read.through >= tail.after => Some(read.join(tail)),
-            None if ended => Some(read),
+            _ if ended => Some(read),
+            Some(tail) if read.through >= tail.after => {
+                let joined = read.join(tail);
+                if grown {
+                    behind = joined;
+                    None
+                } else {
+                    Some(joined)
+                }
+            }
             tail => {
                 behind = read;
                 tail
@@ -1492,6 +1514,10 @@ fn read_slack(
     }
     let (mut read, incomplete) = match tail {
         Some(tail) if tail.answers(wanted) => (tail, None),
+        Some(tail) if !tail.messages.is_empty() && grown => {
+            let reached = tail.through;
+            (tail, Some(Shortfall::EndNotReached { reached }))
+        }
         Some(tail) if !tail.messages.is_empty() => {
             let shortfall = Shortfall::OnlyNewest {
                 held: tail.messages.len(),
@@ -1880,10 +1906,152 @@ mod tests {
                     "{case}: {read:?}"
                 );
                 assert!(read.is_sorted_by(|a, b| a + 1 == *b), "{case}: {read:?}");
-                assert!(
-                    read[read.len() - 1] >= usize::try_from(length).expect("length") - 1,
+                assert_eq!(
+                    read[read.len() - 1],
+                    messages.len() - growth as usize - 1,
                     "{case}: {read:?}"
                 );
+            }
+        }
+    }
+
+    /// The last message comes an hour after the rest. Once the end was read `sightings` times, the
+    /// next page that would reach it finds enough new replies to stop one short of the new end.
+    fn read_while_replies_arrive(
+        length: u64,
+        latest_reply: bool,
+        sightings: u32,
+    ) -> (History, usize) {
+        const MINUTE: u64 = 60_000_000;
+        let mut messages = thread(length, Pace::Steady);
+        let end = messages[messages.len() - 1] + 60 * MINUTE;
+        messages.push(end);
+        let (mut ends, mut calls) = (0, 0);
+        let result = read_slack(5, None, &SLACK, &mut |request| {
+            calls += 1;
+            if ends >= sightings && messages.last() == Some(&end) {
+                let (_, oldest) = request.uri.split_once("oldest=").expect("later page");
+                let oldest = micros(oldest).expect("oldest");
+                let held = messages.len() - messages.partition_point(|at| *at <= oldest);
+                messages.extend((held..20).zip(1..).map(|(_, n)| end + n * MINUTE));
+            }
+            let page = slack_replies(&messages, &request.uri, latest_reply)?;
+            let body: serde_json::Value = serde_json::from_slice(&page.body).expect("page");
+            ends += u32::from(body["has_more"] == false);
+            Ok(page)
+        })
+        .expect("history");
+        assert!(calls <= REPLIES_READS);
+        (result, messages.len())
+    }
+
+    #[test]
+    fn native_slack_reply_posted_behind_the_cached_end_is_read_before_the_window_is_complete() {
+        let (result, length) = read_while_replies_arrive(37, true, 2);
+        assert_eq!(length, 40, "the thread never grew");
+        assert!(result.incomplete.is_none());
+        assert_eq!(positions(&result), [35, 36, 37, 38, 39]);
+        for (length, latest_reply) in
+            (20..200).flat_map(|length| [true, false].map(|latest| (length, latest)))
+        {
+            let (result, end) = read_while_replies_arrive(length, latest_reply, 1);
+            let read = positions(&result);
+            let case = format!("{length}, latest_reply {latest_reply}: {read:?} of {end}");
+            assert!(read.is_sorted_by(|a, b| a + 1 == *b), "{case}");
+            if result.incomplete.is_none() {
+                assert_eq!((read.len(), read.last()), (5, Some(&(end - 1))), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_slack_replies_deleted_during_the_read_do_not_leave_the_window_short() {
+        const MINUTE: u64 = 60_000_000;
+        let mut messages = thread(20, Pace::Steady);
+        messages.extend([60, 61].map(|n| messages[19] + n * MINUTE));
+        let mut ends = 0;
+        let result = read_slack(5, None, &SLACK, &mut |request| {
+            let page = slack_replies(&messages, &request.uri, true)?;
+            let body: serde_json::Value = serde_json::from_slice(&page.body).expect("page");
+            ends += u32::from(body["has_more"] == false);
+            if ends == 1 {
+                messages.truncate(20);
+            }
+            Ok(page)
+        })
+        .expect("history");
+        assert!(ends > 1, "the end was read once");
+        assert!(result.incomplete.is_none());
+        assert_eq!(positions(&result), [15, 16, 17, 18, 19]);
+    }
+
+    #[test]
+    fn native_slack_growth_seen_when_the_bound_runs_out_is_not_called_the_newest() {
+        const DAY: u64 = 86_400_000_000;
+        let mut calls = 0;
+        let mut cached = String::new();
+        let result = read_slack(5, None, &SLACK, &mut |request| {
+            calls += 1;
+            let oldest = request
+                .uri
+                .split_once("oldest=")
+                .map_or(THREAD_START, |(_, oldest)| micros(oldest).expect("oldest"));
+            let latest = THREAD_START + (400 + u64::from(calls)) * DAY;
+            let ended = calls == 2;
+            let at = slack_ts(oldest + if ended { DAY } else { 1 });
+            if ended {
+                cached.clone_from(&at);
+            }
+            response(
+                200,
+                json!({"ok":true,"has_more":!ended,"messages":[
+                    {"ts":at,"text":"reply","latest_reply":slack_ts(latest)}
+                ]}),
+            )
+        })
+        .expect("bounded read");
+        assert_eq!(calls, REPLIES_READS);
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].id, cached);
+        let Some(Shortfall::EndNotReached { reached }) = result.incomplete else {
+            panic!("a thread with newer replies was called read to its end");
+        };
+        assert_eq!(slack_ts(reached), cached);
+    }
+
+    #[test]
+    fn native_slack_message_edited_or_deleted_during_the_read_shows_its_last_copy() {
+        const MINUTE: u64 = 60_000_000;
+        let mut messages = thread(37, Pace::Steady);
+        messages.extend([1, 2].map(|n| messages[36] + (60 + n) * MINUTE));
+        for deleted in [false, true] {
+            let mut ended = 0;
+            let mut last = String::new();
+            let result = read_slack(5, None, &SLACK, &mut |request| {
+                let page = slack_replies(&messages, &request.uri, true)?;
+                let mut body: serde_json::Value = serde_json::from_slice(&page.body).expect("page");
+                let gone = deleted && ended > 0;
+                let copies = body["messages"].as_array_mut().expect("messages");
+                if gone {
+                    copies.retain(|message| message["text"] != "38");
+                }
+                for copy in copies {
+                    if copy["text"] == "38" {
+                        last = format!("copy {ended}");
+                        copy["text"] = json!(last);
+                    }
+                }
+                ended += u32::from(body["has_more"] == false);
+                response(200, body)
+            })
+            .expect("history");
+            assert!(ended > 1, "the end was read once");
+            assert!(result.incomplete.is_none());
+            let read: Vec<_> = result.messages.iter().map(|m| m.text.as_str()).collect();
+            if deleted {
+                assert_eq!(read, ["33", "34", "35", "36", "37"]);
+            } else {
+                assert_eq!(read, ["34", "35", "36", "37", last.as_str()]);
             }
         }
     }
