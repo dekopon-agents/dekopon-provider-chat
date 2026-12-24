@@ -37,13 +37,14 @@ const CHAT_HELP: &str = "\
   chat slack get last N            the N newest messages (1-100) of this Slack thread
   chat slack threads [--since TS]  this Slack conversation's threads, newest activity first
   chat slack get thread TS last N  the N newest messages (1-100) of thread TS here
-  chat slack import TS FILE_ID     import an image attached to a message in this thread
+  chat slack import TS FILE_ID     import a file attached to a message in this thread
   chat slack canvas read TS FILE_ID  read Markdown from a Slack canvas attached to a message in this thread
   chat slack members               the people in this Slack conversation, with their ids and names
   chat slack message post [TEXT]   post TEXT, or only the files queued for your reply, here
   chat slack message edit TS TEXT  replace the text of your message TS
   chat slack message delete TS     delete your message TS
   chat slack message permalink TS  a link to message TS in this conversation
+A new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.
 A Slack `get` sends at most 12 requests; if that misses any of the N newest, `incomplete` says which.
 Edit and delete work only on messages you posted in this conversation.
   chat discord get last N          up to the N newest messages (1-100) of this Discord conversation
@@ -59,7 +60,7 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Platform {
-    /// Read and post in this Slack conversation or import an image from this thread
+    /// Read and post in this Slack conversation or import a file from this thread
     Slack {
         #[command(subcommand)]
         action: SlackAction,
@@ -86,7 +87,7 @@ enum SlackAction {
     },
     /// List the people in this conversation with their Slack ids and names
     Members,
-    /// Import an image attached to a message in the current Slack thread
+    /// Import a file attached to a message in the current Slack thread
     Import { message_ts: String, file_id: String },
     /// Read a native Slack canvas attached to a message in the current thread
     Canvas {

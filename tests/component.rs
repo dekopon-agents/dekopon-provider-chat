@@ -343,7 +343,12 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
         }));
     }
     assert!(root.contains("chat slack get last N"));
-    assert!(root.contains("chat slack import TS FILE_ID"));
+    assert!(root.contains(
+        "  chat slack import TS FILE_ID     import a file attached to a message in this thread\n"
+    ));
+    assert!(root.contains(
+        "\nA new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.\n"
+    ));
     assert!(root.contains("chat slack canvas read TS FILE_ID"));
     assert!(root.contains("chat discord get last N"));
     assert!(root.contains(
@@ -356,7 +361,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert!(root.lines().any(|line| {
         line.trim_start().starts_with("slack")
             && line.ends_with(
-                "Read and post in this Slack conversation or import an image from this thread",
+                "Read and post in this Slack conversation or import a file from this thread",
             )
     }));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
@@ -369,6 +374,13 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert!(root.contains("if that misses any of the N newest, `incomplete` says which"));
     assert!(root.len() < 2048, "{} bytes", root.len());
     assert!(!root.contains("<@U") && !root.contains("<@W"));
+    let slack = help(&["slack", "--help"]);
+    assert!(slack.contains("Import a file attached to a message in the current Slack thread"));
+    let import = help(&["slack", "import", "--help"]);
+    assert!(import.contains("Import a file attached to a message in the current Slack thread"));
+    for page in [&root, &slack, &import] {
+        assert!(!page.contains("image"), "{page}");
+    }
     for (words, verb) in [
         (&["slack", "--help"][..], "get"),
         (&["slack", "get", "--help"][..], "last"),
