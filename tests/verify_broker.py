@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline startup witnesses using brokerd 0.106.0 and a synthetic bearer token."""
+"""Offline startup witnesses using brokerd 0.133.0 and a synthetic bearer token."""
 import os
 import pathlib
 import shutil
@@ -63,7 +63,7 @@ def fixture():
 
 
 def main():
-    assert command("--version").stdout.strip() == "dekopon-brokerd 0.106.0"
+    assert command("--version").stdout.strip() == "dekopon-brokerd 0.133.0"
     capabilities = {
         "slack-history": "chat.slack.history.read",
         "slack-threads": "chat.slack.threads.read",
@@ -83,8 +83,8 @@ def main():
             text = text[:starts[0]] + text[own:end]
             config.write_text("".join(
                 line for line in text.splitlines(keepends=True)
-                if not line.startswith("      drn:secret:chat/") or f"/{only}:" in line
-            ))
+                if "- drn:secret:chat/" not in line or line.strip().rpartition("/")[2].removesuffix("-agent") == only
+            ).replace("        pick:\nprincipals:", "principals:"))
             secret_map = path / "secret-map.yaml"
             heading, *entries = secret_map.read_text().split("  - drn:")
             secret_map.write_text(heading + "".join(
