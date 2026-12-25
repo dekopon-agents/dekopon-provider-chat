@@ -37,8 +37,8 @@ const CHAT_HELP: &str = "\
   chat slack get last N            the N newest messages (1-100) of this Slack thread
   chat slack threads [--since TS]  this Slack conversation's threads, newest activity first
   chat slack get thread TS last N  the N newest messages (1-100) of thread TS here
-  chat slack import TS FILE_ID     import a file attached to a message in this thread
-  chat slack canvas read TS FILE_ID  read Markdown from a Slack canvas attached to a message in this thread
+  chat slack import TS FILE_ID     import a file from a message in this thread; add --thread ROOT for a file in another thread of this conversation
+  chat slack canvas read TS FILE_ID  a Slack canvas in this thread as Markdown
   chat slack members               the people in this Slack conversation, with their ids and names
   chat slack message post [TEXT]   post TEXT, or only the files queued for your reply, here
   chat slack message edit TS TEXT  replace the text of your message TS
@@ -47,9 +47,15 @@ const CHAT_HELP: &str = "\
 A new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.
 A Slack `get` sends at most 12 requests; if that misses any of the N newest, `incomplete` says which.
 Edit and delete work only on messages you posted in this conversation.
-  chat discord get last N          up to the N newest messages (1-100) of this Discord conversation
+  chat discord get last N          the N newest messages (1-100) of this Discord conversation
 In a one-to-one direct message you need no mention and no `follow`.
 To mention someone in Slack, write `<@ID>` using the asker's own Slack mention of that person in this conversation or one unambiguous `chat slack members` match. If neither identifies them, ask the asker to @-mention them. Never take an id from your own earlier replies, and never make one up.";
+
+const IMPORT_HELP: &str = "\
+Example, for a file in another thread:
+  chat slack threads
+  chat slack get thread 1760000000.000100 last 20
+  chat slack import --thread 1760000000.000100 1760000000.000200 F0123ABCD";
 
 #[derive(Parser)]
 #[command(name = "chat", version, about = <Chat as Provider>::DESCRIPTION, after_help = CHAT_HELP, subcommand_required = true)]
@@ -60,7 +66,7 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Platform {
-    /// Read and post in this Slack conversation or import a file from this thread
+    /// Read, post and import files in this Slack conversation
     Slack {
         #[command(subcommand)]
         action: SlackAction,
@@ -87,8 +93,17 @@ enum SlackAction {
     },
     /// List the people in this conversation with their Slack ids and names
     Members,
-    /// Import a file attached to a message in the current Slack thread
-    Import { message_ts: String, file_id: String },
+    /// Import a file attached to a message in this thread, or in another one with --thread ROOT
+    #[command(after_help = IMPORT_HELP)]
+    Import {
+        /// The thread of this conversation that holds the message, if not this one: its `ts` in `chat slack threads`
+        #[arg(long, value_name = "ROOT")]
+        thread: Option<String>,
+        /// The message's `id` in `chat slack get`
+        message_ts: String,
+        /// The file's `id` in that message's `assets`
+        file_id: String,
+    },
     /// Read a native Slack canvas attached to a message in the current thread
     Canvas {
         #[command(subcommand)]
@@ -147,6 +162,7 @@ impl Provider for Chat {
         slack_message::Edit,
         slack_message::Delete,
         slack_message::Permalink,
+        SlackThreadsImport,
     );
 
     fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
@@ -199,18 +215,33 @@ impl Provider for Chat {
             Platform::Slack {
                 action:
                     SlackAction::Import {
+                        thread,
                         message_ts,
                         file_id,
                     },
             } => {
-                let input = SlackAssetInput {
+                let Some(thread_ts) = thread else {
+                    let input = SlackAssetInput {
+                        message_ts,
+                        file_id,
+                    };
+                    if stdin_piped || !input.valid() {
+                        return Err(Usage::new("provide a Slack message timestamp and file ID"));
+                    }
+                    return Ok(Proposal::to::<SlackAssetImport>(input));
+                };
+                if stdin_piped {
+                    return Err(Usage::new("chat slack import: stdin is not read"));
+                }
+                let input = ThreadAssetInput {
+                    thread_ts,
                     message_ts,
                     file_id,
                 };
-                if stdin_piped || !input.valid() {
-                    return Err(Usage::new("provide a Slack message timestamp and file ID"));
-                }
-                Ok(Proposal::to::<SlackAssetImport>(input))
+                input
+                    .check()
+                    .map_err(|error| Usage::new(format!("chat slack import: {error}")))?;
+                Ok(Proposal::to::<SlackThreadsImport>(input))
             }
             Platform::Slack {
                 action: SlackAction::Canvas { action },
@@ -249,10 +280,12 @@ pub struct SlackAssetInput {
 
 impl SlackAssetInput {
     fn valid(&self) -> bool {
-        self.message_ts.len() <= 24
-            && timestamp(&self.message_ts).is_some()
-            && slack_file_id(&self.file_id)
+        message_file(&self.message_ts, &self.file_id)
     }
+}
+
+fn message_file(message_ts: &str, file_id: &str) -> bool {
+    message_ts.len() <= 24 && timestamp(message_ts).is_some() && slack_file_id(file_id)
 }
 
 fn slack_file_id(id: &str) -> bool {
@@ -282,6 +315,73 @@ impl Capability for SlackAssetImport {
         } else {
             Err(HistoryError::InvalidResponse)
         }
+    }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadAssetInput {
+    #[schemars(regex(pattern = SLACK_TS_PATTERN))]
+    thread_ts: String,
+    #[schemars(length(max = 24))]
+    message_ts: String,
+    #[schemars(length(min = 2, max = 32), regex(pattern = "^F[A-Z0-9]+$"))]
+    file_id: String,
+}
+
+impl ThreadAssetInput {
+    fn check(&self) -> Result<(), ThreadImportError> {
+        if !canonical_ts(&self.thread_ts) {
+            return Err(ThreadImportError::Root(self.thread_ts.clone()));
+        }
+        if !message_file(&self.message_ts, &self.file_id) {
+            return Err(ThreadImportError::File);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum ThreadImportError {
+    Root(String),
+    File,
+}
+
+impl fmt::Display for ThreadImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Root(root) => write!(
+                f,
+                "--thread {root:?} is not a Slack timestamp like 1760000000.000100; ROOT is the `ts` that `chat slack threads` prints"
+            ),
+            Self::File => f.write_str(
+                "provide a message's `id` and the `id` of a file in its `assets`, as `chat slack get thread ROOT last 20` prints them",
+            ),
+        }
+    }
+}
+
+impl Failure for ThreadImportError {
+    fn code(&self) -> Code {
+        Code::INVALID_INPUT
+    }
+}
+
+pub struct SlackThreadsImport;
+
+impl Capability for SlackThreadsImport {
+    type Provider = Chat;
+    const NAME: &'static str = "slack.threads.import";
+    const DESCRIPTION: &'static str =
+        "Import one attachment from a message in another thread of the current Slack conversation";
+    const EFFECT: EffectKind = EffectKind::LocalWrite;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = ThreadAssetInput;
+    type Needs = ();
+    type Error = ThreadImportError;
+
+    fn run(input: Self::Input, (): (), _out: &mut Stdout) -> Result<(), Self::Error> {
+        input.check()
     }
 }
 

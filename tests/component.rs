@@ -31,7 +31,7 @@ fn response(body: Value) -> Response {
 fn history_is_read_only_and_slack_import_is_local() {
     let manifest = provider::manifest::<Chat>().expect("manifest");
     assert_eq!(<Chat as Provider>::COMMAND_WORDS, &["chat"]);
-    assert_eq!(manifest.capabilities.len(), 11);
+    assert_eq!(manifest.capabilities.len(), 12);
     assert_eq!(
         manifest.capabilities[0].id.as_str(),
         "chat.slack.history.read"
@@ -70,6 +70,15 @@ fn history_is_read_only_and_slack_import_is_local() {
     assert_eq!(
         manifest.capabilities[4].input_schema["additionalProperties"],
         false
+    );
+    let import = &manifest.capabilities[11];
+    assert_eq!(import.id.as_str(), "chat.slack.threads.import");
+    assert_eq!(import.effect, EffectKind::LocalWrite);
+    assert_eq!(import.risk, RiskLevel::Low);
+    assert_eq!(import.input_schema["additionalProperties"], false);
+    assert_eq!(
+        import.input_schema["required"],
+        json!(["thread_ts", "message_ts", "file_id"])
     );
     assert!(
         manifest.capabilities[4].input_schema["properties"]
@@ -344,7 +353,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     }
     assert!(root.contains("chat slack get last N"));
     assert!(root.contains(
-        "  chat slack import TS FILE_ID     import a file attached to a message in this thread\n"
+        "  chat slack import TS FILE_ID     import a file from a message in this thread; add --thread ROOT for a file in another thread of this conversation\n"
     ));
     assert!(root.contains(
         "\nA new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.\n"
@@ -360,9 +369,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert_eq!(root, help(&["--help"]));
     assert!(root.lines().any(|line| {
         line.trim_start().starts_with("slack")
-            && line.ends_with(
-                "Read and post in this Slack conversation or import a file from this thread",
-            )
+            && line.ends_with("Read, post and import files in this Slack conversation")
     }));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
     assert!(
@@ -375,9 +382,27 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert!(root.len() < 2048, "{} bytes", root.len());
     assert!(!root.contains("<@U") && !root.contains("<@W"));
     let slack = help(&["slack", "--help"]);
-    assert!(slack.contains("Import a file attached to a message in the current Slack thread"));
     let import = help(&["slack", "import", "--help"]);
-    assert!(import.contains("Import a file attached to a message in the current Slack thread"));
+    for page in [&slack, &import] {
+        assert!(page.contains(
+            "Import a file attached to a message in this thread, or in another one with --thread ROOT"
+        ));
+    }
+    assert!(import.contains("--thread <ROOT>"));
+    let example = import
+        .lines()
+        .find_map(|line| line.strip_prefix("  chat slack import "))
+        .expect("an import example");
+    let argv = ["slack", "import"]
+        .into_iter()
+        .chain(example.split(' '))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        provider::command::<Chat>(&argv, false),
+        CommandRunOutcome::Proposed { capability, .. }
+            if capability.as_str() == "chat.slack.threads.import"
+    ));
     for page in [&root, &slack, &import] {
         assert!(!page.contains("image"), "{page}");
     }
@@ -396,6 +421,105 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
                 .is_some_and(|rest| !rest.trim().is_empty())
         }));
     }
+}
+
+#[test]
+fn import_with_a_thread_proposes_only_the_root_message_and_file() {
+    let run = |words: &[&str], stdin_piped| {
+        let argv = words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>();
+        provider::command::<Chat>(&argv, stdin_piped)
+    };
+    let (root, ts, file) = ("1760000000.000100", "1760000000.000200", "F0123ABCD");
+    for words in [
+        ["slack", "import", "--thread", root, ts, file],
+        ["slack", "import", ts, file, "--thread", root],
+    ] {
+        assert!(
+            matches!(
+                run(&words, false),
+                CommandRunOutcome::Proposed { capability, input, secret_use: None }
+                    if capability.as_str() == "chat.slack.threads.import"
+                        && input == json!({"thread_ts": root, "message_ts": ts, "file_id": file})
+            ),
+            "{words:?}"
+        );
+        assert!(matches!(
+            run(&words, true),
+            CommandRunOutcome::Failed { .. }
+        ));
+    }
+    for bad in [
+        "yesterday",
+        "",
+        "1760000000",
+        "1760000000.1",
+        "0760000000.000100",
+        "1760000000.000100 ",
+        "C0123ABCD",
+    ] {
+        let CommandRunOutcome::Failed { error } =
+            run(&["slack", "import", "--thread", bad, ts, file], false)
+        else {
+            panic!("{bad:?} must be a usage error");
+        };
+        assert!(matches!(
+            run(&["slack", "import", "--thread", bad, "notats", file], false),
+            CommandRunOutcome::Failed { error: both } if both.message == error.message
+        ));
+        assert!(
+            error.message.contains(&format!(
+                "chat slack import: --thread {bad:?} is not a Slack timestamp like 1760000000.000100; ROOT is the `ts` that `chat slack threads` prints"
+            )),
+            "{}",
+            error.message
+        );
+    }
+    for words in [
+        ["slack", "import", "--thread", root, "notats", file],
+        ["slack", "import", "--thread", root, ts, "report.pdf"],
+    ] {
+        assert!(
+            matches!(
+                run(&words, false),
+                CommandRunOutcome::Failed { error }
+                    if error.message.contains("provide a message's `id` and the `id` of a file")
+            ),
+            "{words:?}"
+        );
+    }
+}
+
+#[test]
+fn component_validates_a_thread_import_without_any_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let valid = json!({"thread_ts":"1760000000.000100","message_ts":"1760000000.000200","file_id":"F0123ABCD"});
+    let with = |key: &str, value: &str| {
+        let mut input = valid.clone();
+        input[key] = json!(value);
+        input
+    };
+    for (input, accepted) in [
+        (valid.clone(), true),
+        (with("thread_ts", "1760000000.1"), false),
+        (with("message_ts", "notats"), false),
+        (with("file_id", "report.pdf"), false),
+        (with("channel", "C0123ABCD"), false),
+        (
+            json!({"message_ts":"1760000000.000200","file_id":"F0123ABCD"}),
+            false,
+        ),
+    ] {
+        let output =
+            Harness::<Chat>::get(component()).call("chat.slack.threads.import", input.clone())?;
+        assert_eq!(output.status == 0, accepted, "{input}: {}", output.stderr);
+        assert!(output.stdout.is_empty(), "{input}");
+        assert!(output.http_calls.is_empty(), "{input}");
+        assert!(output.http_request.is_none(), "{input}");
+    }
+    Ok(())
 }
 
 #[test]
