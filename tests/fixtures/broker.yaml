@@ -9,11 +9,20 @@ providers:
   - chat-provider.wasm
 agents:
   fixture-agent:
-    secrets:
-      drn:secret:chat/slack-history: drn:secret:chat/slack-history-agent
-      drn:secret:chat/slack-threads: drn:secret:chat/slack-threads-agent
-      drn:secret:chat/slack-roster: drn:secret:chat/slack-roster-agent
-      drn:secret:chat/discord-history: drn:secret:chat/discord-history-agent
+    credentials:
+      chat:
+        default:
+          - drn:secret:chat/slack-history-agent
+          - drn:secret:chat/slack-threads-agent
+          - drn:secret:chat/slack-roster-agent
+          - drn:secret:chat/discord-history-agent
+          - drn:secret:chat/slack-canvas-locate
+          - drn:secret:chat/slack-canvas-read
+        pick:
+          - drn:secret:chat/slack-history
+          - drn:secret:chat/slack-threads
+          - drn:secret:chat/slack-roster
+          - drn:secret:chat/discord-history
 principals:
   test-user: { subjects: [drn:slack:user:tfixture:ufixture, drn:discord:user::123456789012345678] }
 identities:
@@ -28,7 +37,6 @@ capabilities:
   chat:
     capabilities:
       chat.slack.history.read:
-        defaultSecretUse: { drn: "drn:secret:chat/slack-history", sink: httpBearer }
         constraints:
           timeoutMs: 10000
           http:
@@ -46,7 +54,6 @@ capabilities:
               - method: GET
                 path: /api/auth.test
       chat.slack.threads.read:
-        defaultSecretUse: { drn: "drn:secret:chat/slack-threads", sink: httpBearer }
         constraints:
           timeoutMs: 10000
           http:
@@ -69,7 +76,6 @@ capabilities:
               - method: GET
                 path: /api/auth.test
       chat.slack.members.read:
-        defaultSecretUse: { drn: "drn:secret:chat/slack-roster", sink: httpBearer }
         constraints:
           timeoutMs: 10000
           http:
@@ -89,7 +95,6 @@ capabilities:
                 query:
                   allowed: [user]
       chat.discord.history.read:
-        defaultSecretUse: { drn: "drn:secret:chat/discord-history", sink: httpBot }
         constraints:
           timeoutMs: 10000
           http:
@@ -104,7 +109,6 @@ capabilities:
                 query:
                   allowed: [limit, before]
       chat.slack.canvas.locate:
-        defaultSecretUse: { drn: "drn:secret:chat/slack-canvas-locate", sink: httpBearer }
         constraints:
           timeoutMs: 10000
           http:
@@ -120,7 +124,6 @@ capabilities:
                   pinned: {channel: conversation.id, ts: conversation.thread}
                   allowed: [oldest, inclusive, limit]
       chat.slack.canvas.read:
-        defaultSecretUse: { drn: "drn:secret:chat/slack-canvas-read", sink: httpBearer }
         constraints:
           timeoutMs: 20000
           http:
