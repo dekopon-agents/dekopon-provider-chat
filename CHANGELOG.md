@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-25
+
+### Added
+
+- `chat slack import --thread ROOT TS FILE_ID` opens a file from another thread of the same Slack conversation. It has its own capability, `chat.slack.threads.import`, to configure and grant, and needs Dekopon 0.132.0 or newer.
+
+### Changed
+
+- `chat --help` and the thread commands tell the agent to look in the conversation's other threads before it asks for something again.
+
 ## [0.7.0] - 2026-12-23
 
 ### Changed
