@@ -377,6 +377,17 @@ fn message_commands_are_proposed_and_permitted_only_under_their_own_grant() {
     let manifest = provider::manifest::<Chat>().expect("manifest");
     let policies = include_str!("fixtures/policies.cedar");
     let engine = PolicyEngine::new(policies, &fixture_world()).expect("fixture policy");
+    let secrets: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(include_str!("fixtures/secret-map.yaml")).expect("secret map");
+    let bound = secrets["secrets"]
+        .as_sequence()
+        .expect("secrets")
+        .iter()
+        .flat_map(|secret| secret["bindings"].as_sequence().expect("bindings"))
+        .flat_map(|binding| binding["capabilities"].as_sequence().expect("capabilities"))
+        .map(|capability| capability.as_str().expect("capability").to_owned())
+        .collect::<Vec<_>>();
+    assert!(!bound.is_empty());
     let ts = "1700000000.000100";
     for (verb, argv, input) in [
         (
@@ -413,7 +424,7 @@ fn message_commands_are_proposed_and_permitted_only_under_their_own_grant() {
         let entry = &fixture["capabilities"]["chat"]["capabilities"][action.as_str()];
         assert!(entry["constraints"]["timeoutMs"].is_u64(), "{action}");
         assert!(entry["constraints"]["http"].is_null(), "{action}");
-        assert!(entry["defaultSecretUse"].is_null(), "{action}");
+        assert!(!bound.contains(&action), "{action}");
         let declared = manifest
             .capabilities
             .iter()
