@@ -127,7 +127,11 @@ fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Res
             ),
             reply(
                 "https://slack.com/api/conversations.members?limit=200&cursor=c%3D1",
-                json!({"ok":true,"members":["W2","UB"],"response_metadata":{"next_cursor":""}}),
+                json!({"ok":true,"members":["W2","UB","UME"],"response_metadata":{"next_cursor":""}}),
+            ),
+            reply(
+                "https://slack.com/api/auth.test",
+                json!({"ok":true,"user_id":"UME"}),
             ),
             reply(
                 "https://slack.com/api/users.info?user=U1",
@@ -145,6 +149,10 @@ fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Res
                 "https://slack.com/api/users.info?user=UB",
                 json!({"ok":true,"user":{"name":"bot","is_bot":true,"profile":{}}}),
             ),
+            reply(
+                "https://slack.com/api/users.info?user=UME",
+                json!({"ok":true,"user":{"name":"helper","is_bot":true,"profile":{}}}),
+            ),
         ]
         .into(),
         stdout: Vec::new(),
@@ -157,8 +165,44 @@ fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Res
     assert_eq!(
         roster,
         json!({"members":[
+            {"id":"UME","you":true,"name":"helper","realName":null,"displayName":null},
             {"id":"U1","name":"one","realName":"One","displayName":"Uno"},
             {"id":"W2","name":"two","realName":null,"displayName":null},
+        ]})
+    );
+    Ok(())
+}
+
+#[test]
+fn mounted_slack_members_without_an_own_id_lists_the_people_and_says_why() -> Result<()> {
+    let reply = |uri: &str, body: Value| (uri.to_owned(), serde_json::to_vec(&body).unwrap());
+    let script = SlackScript {
+        replies: [
+            reply(
+                "https://slack.com/api/conversations.members?limit=200",
+                json!({"ok":true,"members":["U1"]}),
+            ),
+            reply(
+                "https://slack.com/api/auth.test",
+                json!({"ok":false,"error":"ratelimited","secret":"x"}),
+            ),
+            reply(
+                "https://slack.com/api/users.info?user=U1",
+                json!({"ok":true,"user":{"name":"one","profile":{}}}),
+            ),
+        ]
+        .into(),
+        stdout: Vec::new(),
+        stderr: String::new(),
+    };
+    let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
+    assert_eq!(exit, Ok(()));
+    assert!(data.replies.is_empty());
+    let roster: Value = serde_json::from_slice(&data.stdout).unwrap();
+    assert_eq!(
+        roster,
+        json!({"youUnavailable":"throttled: history throttled","members":[
+            {"id":"U1","name":"one","realName":null,"displayName":null},
         ]})
     );
     Ok(())

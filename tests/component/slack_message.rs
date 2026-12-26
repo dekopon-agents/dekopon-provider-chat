@@ -190,10 +190,9 @@ fn help_lists_the_message_commands_and_limits_edit_and_delete_to_own_messages() 
     assert_eq!(status, 0);
     for line in [
         "  chat slack message post [TEXT]   ",
-        "  chat slack message edit TS TEXT  ",
-        "  chat slack message delete TS     ",
+        "  chat slack message edit TS TEXT  replace the text of your message TS\n",
+        "  chat slack message delete TS     delete your message TS\n",
         "  chat slack message permalink TS  ",
-        "Edit and delete work only on messages you posted in this conversation.",
     ] {
         assert!(stdout.contains(line), "{line}");
     }
