@@ -58,6 +58,65 @@ fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
 }
 
 #[test]
+fn mounted_slack_reads_leave_out_the_bots_own_progress_card() -> Result<()> {
+    let reply = |uri: &str, body: Value| (uri.to_owned(), serde_json::to_vec(&body).unwrap());
+    let message = |ts: &str, user: &str, text: &str, block: &str| json!({"ts":ts,"user":user,"text":text,"blocks":[{"type":block}]});
+    let page = json!({"ok":true,"messages":[
+        message("1760000000.000001", "U_SYNTHETIC_HUMAN", "question", "rich_text"),
+        message("1760000000.000002", "U_SYNTHETIC_BOT", "4 steps \u{b7} 34s", "plan"),
+        message("1760000000.000003", "U_SYNTHETIC_BOT", "answer", "rich_text"),
+    ]});
+    let identity = json!({"ok":true,"user_id":"U_SYNTHETIC_BOT"});
+    for (capability, input, uri, list, key) in [
+        (
+            "chat.slack.history.read",
+            json!({"count":2}),
+            "https://slack.com/api/conversations.replies?limit=20",
+            "messages",
+            "id",
+        ),
+        (
+            "chat.slack.threads.read",
+            json!({"thread":{"ts":"1760000000.000001","count":2}}),
+            "https://slack.com/api/conversations.replies?ts=1760000000.000001&limit=20",
+            "messages",
+            "id",
+        ),
+        (
+            "chat.slack.threads.read",
+            json!({}),
+            "https://slack.com/api/conversations.history?limit=100",
+            "threads",
+            "ts",
+        ),
+    ] {
+        let script = SlackScript {
+            replies: [
+                reply(uri, page.clone()),
+                reply("https://slack.com/api/auth.test", identity.clone()),
+            ]
+            .into(),
+            stdout: Vec::new(),
+            stderr: String::new(),
+        };
+        let (exit, data) = run_mounted(script, capability, &input)?;
+        assert_eq!(exit, Ok(()), "{}", data.stderr);
+        assert!(data.replies.is_empty());
+        let result: Value = serde_json::from_slice(&data.stdout).unwrap();
+        let mut read: Vec<_> = result[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry[key].as_str().unwrap())
+            .collect();
+        read.sort_unstable();
+        assert_eq!(read, ["1760000000.000001", "1760000000.000003"]);
+        assert_eq!(result["truncated"], false);
+    }
+    Ok(())
+}
+
+#[test]
 fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Result<()> {
     let reply = |uri: &str, body: Value| (uri.to_owned(), serde_json::to_vec(&body).unwrap());
     let script = SlackScript {
