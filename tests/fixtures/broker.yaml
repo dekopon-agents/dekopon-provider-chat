@@ -4,7 +4,7 @@ secretMapPath: secret-map.yaml
 policiesPath: policies.cedar
 strict: true
 hostLimits:
-  maxHttpRequests: 33
+  maxHttpRequests: 34
 providers:
   - chat-provider.wasm
 agents:
@@ -81,7 +81,7 @@ capabilities:
           http:
             allowedHosts: [slack.com]
             allowedMethods: [GET]
-            maxRequests: 33
+            maxRequests: 34
             maxRequestBytes: 1024
             maxResponseBytes: 524288
             requestTemplates:
@@ -94,6 +94,8 @@ capabilities:
                 path: /api/users.info
                 query:
                   allowed: [user]
+              - method: GET
+                path: /api/auth.test
       chat.discord.history.read:
         constraints:
           timeoutMs: 10000

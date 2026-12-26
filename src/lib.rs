@@ -38,19 +38,19 @@ const CHAT_HELP: &str = "\
   chat slack get last N            the N newest messages (1-100) of this Slack thread
   chat slack threads [--since TS]  this Slack conversation's threads, newest activity first
   chat slack get thread TS last N  the N newest messages (1-100) of thread TS here
-  chat slack import TS FILE_ID     import a file from a message in this thread; add --thread ROOT for a file in another thread of this conversation
+  chat slack import TS FILE_ID     import a file from a message in this thread, or in another with --thread ROOT
   chat slack canvas read TS FILE_ID  a Slack canvas in this thread as Markdown
-  chat slack members               the people in this Slack conversation, with their ids and names
+  chat slack members               the people in this Slack conversation, and which one is you
   chat slack message post [TEXT]   post TEXT, or only the files queued for your reply, here
   chat slack message edit TS TEXT  replace the text of your message TS
   chat slack message delete TS     delete your message TS
   chat slack message permalink TS  a link to message TS in this conversation
 A new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.
-A Slack `get` sends at most 12 requests; if that misses any of the N newest, `incomplete` says which.
-Edit and delete work only on messages you posted in this conversation.
+If a Slack `get` misses any of the N newest, `incomplete` says which.
   chat discord get last N          the N newest messages (1-100) of this Discord conversation
 In a one-to-one direct message you need no mention and no `follow`.
-To mention someone in Slack, write `<@ID>` using the asker's own Slack mention of that person in this conversation or one unambiguous `chat slack members` match. If neither identifies them, ask the asker to @-mention them. Never take an id from your own earlier replies, and never make one up.";
+In a Slack message, `<@U0123ABC>` is a person or an app, by id. `chat slack members` says who is who and which one is you. If you can't find out, go on with your best guess and say what you assumed.
+To mention someone, write `<@ID>` with the id from the asker's own mention of them here or one unambiguous `members` match; if neither, ask the asker to @-mention them. Never take an id from your own earlier replies or make one up.";
 
 const IMPORT_HELP: &str = "\
 Example, for a file in another thread:
@@ -92,7 +92,7 @@ enum SlackAction {
         #[arg(long, value_name = "TS")]
         since: Option<String>,
     },
-    /// List the people in this conversation with their Slack ids and names
+    /// List the people in this conversation with their Slack ids and names, and which one is you
     Members,
     /// Import a file attached to a message in this thread, or in another one with --thread ROOT
     #[command(after_help = IMPORT_HELP)]
@@ -583,8 +583,7 @@ pub struct SlackMembers;
 impl Capability for SlackMembers {
     type Provider = Chat;
     const NAME: &'static str = "slack.members.read";
-    const DESCRIPTION: &'static str =
-        "List the people in the attested Slack conversation with their ids and names";
+    const DESCRIPTION: &'static str = "List the people in the attested Slack conversation with their ids and names, and which one is the agent";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = MembersInput;
@@ -643,14 +642,28 @@ impl Failure for RosterError {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Roster {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    you_unavailable: Option<YouUnavailable>,
     members: Vec<Member>,
+}
+
+struct YouUnavailable(RosterError);
+
+impl Serialize for YouUnavailable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self(error) = self;
+        serializer.collect_str(&format_args!("{}: {error}", error.code().as_str()))
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Member {
     id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    you: bool,
     name: Option<String>,
     real_name: Option<String>,
     display_name: Option<String>,
@@ -720,6 +733,26 @@ fn named(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn slack_user_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn own_id(
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<String, RosterError> {
+    let invalid = RosterError::History(HistoryError::InvalidResponse);
+    let uri = base.join("/api/auth.test").map_err(|_| invalid)?;
+    let identity: AuthTest = roster_page(uri, send)?;
+    if !identity.ok {
+        return Err(roster_failure(identity.error.as_deref()));
+    }
+    if !slack_user_id(&identity.user_id) {
+        return Err(invalid);
+    }
+    Ok(identity.user_id)
+}
+
 fn read_roster(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
@@ -742,7 +775,7 @@ fn read_roster(
             return Err(roster_failure(page.error.as_deref()));
         }
         for id in page.members.ok_or(invalid)? {
-            if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            if !slack_user_id(&id) {
                 return Err(invalid);
             }
             if seen.insert(id.clone()) {
@@ -773,6 +806,19 @@ fn read_roster(
         }
         cursor = Some(next);
     }
+    let (mut you, you_unavailable) = match own_id(base, send) {
+        Ok(id) => {
+            let you = Member {
+                id,
+                you: true,
+                name: None,
+                real_name: None,
+                display_name: None,
+            };
+            (Some(you), None)
+        }
+        Err(error) => (None, Some(YouUnavailable(error))),
+    };
     let mut members = Vec::new();
     for id in ids {
         let uri = base
@@ -783,21 +829,31 @@ fn read_roster(
             return Err(roster_failure(info.error.as_deref()));
         }
         let user = info.user.ok_or(invalid)?;
-        if user.deleted || user.is_bot || id == "USLACKBOT" {
+        let own = you.as_mut().filter(|you| you.id == id);
+        if own.is_none() && (user.deleted || user.is_bot || id == "USLACKBOT") {
             continue;
         }
         let profile = user.profile.unwrap_or(SlackProfile {
             display_name: None,
             real_name: None,
         });
-        members.push(Member {
+        let member = Member {
             id,
+            you: own.is_some(),
             name: named(user.name),
             real_name: named(user.real_name.or(profile.real_name)),
             display_name: named(profile.display_name),
-        });
+        };
+        match own {
+            Some(you) => *you = member,
+            None => members.push(member),
+        }
     }
-    Ok(Roster { members })
+    members.splice(0..0, you);
+    Ok(Roster {
+        you_unavailable,
+        members,
+    })
 }
 
 fn write_json(value: &impl Serialize, out: &mut Stdout) -> Result<(), HistoryError> {
@@ -958,6 +1014,8 @@ struct Block {
 #[derive(Deserialize)]
 struct AuthTest {
     ok: bool,
+    #[serde(default)]
+    error: Option<String>,
     #[serde(default)]
     user_id: String,
 }
@@ -4045,6 +4103,7 @@ mod tests {
     fn scripted_roster(
         pages: Vec<Vec<String>>,
         users: serde_json::Value,
+        auth: Result<Response, HttpError>,
     ) -> (Vec<String>, Result<Roster, RosterError>) {
         let mut calls = Vec::new();
         let last = pages.len();
@@ -4057,6 +4116,8 @@ mod tests {
                     json!({"ok":true,"members":pages[page - 1],
                     "response_metadata":{"next_cursor": if page < last { format!("p{page}=") } else { String::new() }}}),
                 )
+            } else if request.uri == AUTH_TEST {
+                auth.clone()
             } else {
                 let id = request.uri.rsplit('=').next().expect("user id").to_owned();
                 response(200, users[&id].clone())
@@ -4065,17 +4126,29 @@ mod tests {
         (calls, result)
     }
 
+    fn own_identity() -> Result<Response, HttpError> {
+        let mut identity = identity();
+        identity["user_id"] = json!("UME");
+        response(200, identity)
+    }
+
     fn user(name: &str, deleted: bool, bot: bool, display: &str) -> serde_json::Value {
         json!({"ok":true,"user":{"name":name,"deleted":deleted,"is_bot":bot,
             "profile":{"display_name":display,"real_name":format!("{name} Real")}}})
     }
 
     #[test]
-    fn native_roster_pages_to_the_end_drops_bots_and_deleted_and_nulls_missing_names() {
+    fn native_roster_puts_the_agent_first_and_marked_and_drops_other_bots_and_deleted() {
         let (calls, roster) = scripted_roster(
             vec![
                 vec!["U1".into(), "W2".into(), "UB".into()],
-                vec!["U1".into(), "UD".into(), "USLACKBOT".into(), "U5".into()],
+                vec![
+                    "U1".into(),
+                    "UD".into(),
+                    "USLACKBOT".into(),
+                    "UME".into(),
+                    "U5".into(),
+                ],
             ],
             json!({
                 "U1": user("one", false, false, "Uno"),
@@ -4083,19 +4156,23 @@ mod tests {
                 "UB": user("bot", false, true, "Bot"),
                 "UD": user("gone", true, false, "Gone"),
                 "USLACKBOT": user("slackbot", false, false, "Slackbot"),
+                "UME": user("helper", false, true, "Helper"),
                 "U5": {"ok":true,"user":{"profile":{}}},
             }),
+            own_identity(),
         );
         assert_eq!(
             calls,
             [
                 "https://slack.com/api/conversations.members?limit=200",
                 "https://slack.com/api/conversations.members?limit=200&cursor=p1%3D",
+                AUTH_TEST,
                 "https://slack.com/api/users.info?user=U1",
                 "https://slack.com/api/users.info?user=W2",
                 "https://slack.com/api/users.info?user=UB",
                 "https://slack.com/api/users.info?user=UD",
                 "https://slack.com/api/users.info?user=USLACKBOT",
+                "https://slack.com/api/users.info?user=UME",
                 "https://slack.com/api/users.info?user=U5",
             ]
         );
@@ -4103,6 +4180,7 @@ mod tests {
         assert_eq!(
             roster,
             json!({"members":[
+                {"id":"UME","you":true,"name":"helper","realName":"helper Real","displayName":"Helper"},
                 {"id":"U1","name":"one","realName":"one Real","displayName":"Uno"},
                 {"id":"W2","name":"two","realName":"two Real","displayName":null},
                 {"id":"U5","name":null,"realName":null,"displayName":null},
@@ -4111,9 +4189,81 @@ mod tests {
     }
 
     #[test]
+    fn native_roster_gives_an_unlisted_agent_by_id_alone_without_fetching_its_profile() {
+        let (calls, roster) = scripted_roster(
+            vec![vec!["U1".into()]],
+            json!({"U1": user("one", false, false, "Uno")}),
+            own_identity(),
+        );
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            serde_json::to_value(roster.expect("roster")).expect("json"),
+            json!({"members":[
+                {"id":"UME","you":true,"name":null,"realName":null,"displayName":null},
+                {"id":"U1","name":"one","realName":"one Real","displayName":"Uno"},
+            ]})
+        );
+    }
+
+    #[test]
+    fn native_roster_survives_an_unknown_own_id_and_names_the_reason_without_the_body() {
+        let slack = |error: &str| response(200, json!({"ok":false,"error":error,"secret":"x"}));
+        for (auth, reason) in [
+            (
+                slack("missing_scope"),
+                "missing-scope: the Slack app lacks a scope the roster needs",
+            ),
+            (
+                slack("invalid_auth"),
+                "permission-denied: history permission denied",
+            ),
+            (slack("ratelimited"), "throttled: history throttled"),
+            (
+                slack("secret_new_error"),
+                "page-failed: history page failed",
+            ),
+            (
+                response(429, json!({"secret":"x"})),
+                "throttled: history throttled",
+            ),
+            (
+                Err(HttpError {
+                    code: HttpErrorCode::Connect,
+                    message: "secret".into(),
+                }),
+                "http-failed: history request failed",
+            ),
+            (
+                response(200, json!({"ok":true})),
+                "invalid-response: invalid history response",
+            ),
+            (
+                response(200, json!({"ok":true,"user_id":"<@secret>"})),
+                "invalid-response: invalid history response",
+            ),
+        ] {
+            let (calls, roster) = scripted_roster(
+                vec![vec!["U1".into(), "UME".into()]],
+                json!({
+                    "U1": user("one", false, false, "Uno"),
+                    "UME": user("helper", false, true, "Helper"),
+                }),
+                auth,
+            );
+            assert_eq!(calls.iter().filter(|uri| *uri == AUTH_TEST).count(), 1);
+            assert_eq!(
+                serde_json::to_value(roster.expect("roster")).expect("json"),
+                json!({"youUnavailable":reason,"members":[
+                    {"id":"U1","name":"one","realName":"one Real","displayName":"Uno"},
+                ]})
+            );
+        }
+    }
+
+    #[test]
     fn native_roster_over_budget_reports_the_exact_count_or_at_least() {
         let ids = |from: usize, to: usize| (from..to).map(|n| format!("U{n}")).collect::<Vec<_>>();
-        let (calls, result) = scripted_roster(vec![ids(0, 33)], json!({}));
+        let (calls, result) = scripted_roster(vec![ids(0, 33)], json!({}), own_identity());
         assert_eq!(
             result.err(),
             Some(RosterError::TooManyMembers {
@@ -4122,7 +4272,8 @@ mod tests {
             })
         );
         assert_eq!(calls.len(), 1);
-        let (calls, result) = scripted_roster(vec![ids(0, 32), ids(32, 40)], json!({}));
+        let (calls, result) =
+            scripted_roster(vec![ids(0, 32), ids(32, 40)], json!({}), own_identity());
         assert_eq!(
             result.err(),
             Some(RosterError::TooManyMembers {
@@ -4131,13 +4282,13 @@ mod tests {
             })
         );
         assert_eq!(calls.len(), 1);
-        let users: serde_json::Map<_, _> = ids(0, 31)
+        let users: serde_json::Map<_, _> = ids(0, 32)
             .into_iter()
             .map(|id| (id, user("n", false, false, "d")))
             .collect();
-        let (calls, result) = scripted_roster(vec![ids(0, 31)], users.into());
-        assert_eq!(result.expect("fits exactly").members.len(), 31);
-        assert_eq!(calls.len(), ROSTER_REQUESTS - 1);
+        let (calls, result) = scripted_roster(vec![ids(0, 32)], users.into(), own_identity());
+        assert_eq!(result.expect("fits exactly").members.len(), 33);
+        assert_eq!(calls.len(), 34);
     }
 
     #[test]
@@ -4192,9 +4343,11 @@ mod tests {
         let (calls, _) = scripted_roster(
             vec![vec!["U1".into()]],
             json!({"U1": user("one", false, false, "x")}),
+            own_identity(),
         );
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert!(calls.iter().all(|uri| !uri.contains("channel")));
-        assert_eq!(calls[1], "https://slack.com/api/users.info?user=U1");
+        assert_eq!(calls[1], AUTH_TEST);
+        assert_eq!(calls[2], "https://slack.com/api/users.info?user=U1");
     }
 }

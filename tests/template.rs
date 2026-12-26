@@ -13,6 +13,24 @@ fn constraints(capability: &str) -> HttpConstraints {
     constraints
 }
 
+fn bindings(capability: &str) -> Vec<serde_yaml_ng::Value> {
+    let secrets: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(include_str!("fixtures/secret-map.yaml")).expect("secret map");
+    let id = format!("chat.{capability}");
+    secrets["secrets"]
+        .as_sequence()
+        .expect("secrets")
+        .iter()
+        .flat_map(|secret| secret["bindings"].as_sequence().expect("bindings"))
+        .filter(|binding| {
+            binding["capabilities"]
+                .as_sequence()
+                .is_some_and(|ids| ids.iter().any(|bound| bound == id.as_str()))
+        })
+        .cloned()
+        .collect()
+}
+
 fn slots(thread: bool) -> ChatSlotValues {
     let mut slots = ChatSlotValues::default();
     slots.insert(ChatSlot::ConversationId, "Cclaim".into());
@@ -34,7 +52,7 @@ async fn denied_under(grant: HttpConstraints, thread: bool, method: &str, uri: &
     let mut client = BufferedHttpClient::authorized(
         grant,
         HttpHostCeilings {
-            max_requests: 33,
+            max_requests: 34,
             ..HttpHostCeilings::default()
         },
         Duration::from_secs(2),
@@ -229,6 +247,12 @@ async fn attested_root_slots_only_send_their_own_replies_uri() {
 
 #[tokio::test]
 async fn attested_slots_admit_only_a_query_free_auth_test() {
+    for capability in ["slack.history.read", "slack.members.read"] {
+        admits_auth_test(capability).await;
+    }
+}
+
+async fn admits_auth_test(capability: &str) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
@@ -242,13 +266,19 @@ async fn attested_slots_admit_only_a_query_free_auth_test() {
             .expect("reply");
         String::from_utf8_lossy(&bytes[..n]).to_string()
     });
-    let mut grant = constraints("slack.history.read");
+    let mut grant = constraints(capability);
     grant.allowed_hosts = vec![address.to_string()];
     grant.allow_plaintext_loopback = true;
-    let mut client =
-        BufferedHttpClient::authorized(grant, HttpHostCeilings::default(), Duration::from_secs(3))
-            .expect("valid grant")
-            .with_chat_slots(slots(true));
+    let mut client = BufferedHttpClient::authorized(
+        grant,
+        HttpHostCeilings {
+            max_requests: 34,
+            ..HttpHostCeilings::default()
+        },
+        Duration::from_secs(3),
+    )
+    .expect("valid grant")
+    .with_chat_slots(slots(true));
     let response = client
         .send(Request {
             method: "GET".into(),
@@ -372,21 +402,10 @@ async fn threads_guest_channel_unlisted_keys_and_auth_test_queries_deny_before_d
 
 #[test]
 fn slack_thread_read_budgets_cover_eleven_reads_and_the_identity_request() {
-    let secrets: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(include_str!("fixtures/secret-map.yaml")).expect("secret map");
     for capability in ["slack.history.read", "slack.threads.read"] {
         assert_eq!(constraints(capability).max_requests, 12, "{capability}");
-        let id = format!("chat.{capability}");
-        let injections = secrets["secrets"]
-            .as_sequence()
-            .expect("secrets")
+        let injections = bindings(capability)
             .iter()
-            .flat_map(|secret| secret["bindings"].as_sequence().expect("bindings"))
-            .filter(|binding| {
-                binding["capabilities"]
-                    .as_sequence()
-                    .is_some_and(|ids| ids.iter().any(|bound| bound == id.as_str()))
-            })
             .map(|binding| binding["maxInjections"].as_u64().expect("maxInjections"))
             .collect::<Vec<_>>();
         assert_eq!(injections, [12, 12], "{capability}");
@@ -406,24 +425,41 @@ async fn roster_requests_outside_the_template_deny_before_dns() {
         ("GET", "/api/conversations.replies?limit=5"),
         ("POST", "/api/conversations.members?limit=200"),
         ("POST", "/api/users.info?user=U1"),
+        ("GET", "/api/auth.test?user=U1"),
+        ("POST", "/api/auth.test"),
     ] {
         denied_by("slack.members.read", true, method, uri).await;
     }
 }
 
-#[tokio::test]
-async fn roster_budget_of_33_fits_the_template_grant() {
+#[test]
+fn roster_budget_of_34_fits_the_template_grant_and_its_credentials() {
+    let fixture: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(include_str!("fixtures/broker.yaml")).expect("broker fixture");
+    assert_eq!(fixture["hostLimits"]["maxHttpRequests"], 34);
     let grant = constraints("slack.members.read");
-    assert_eq!(grant.max_requests, 33);
+    assert_eq!(grant.max_requests, 34);
     BufferedHttpClient::authorized(
         grant,
         HttpHostCeilings {
-            max_requests: 33,
+            max_requests: 34,
             ..HttpHostCeilings::default()
         },
         Duration::from_secs(2),
     )
-    .expect("33 requests fit a raised ceiling");
+    .expect("34 requests fit a raised ceiling");
+    let bindings = bindings("slack.members.read");
+    assert_eq!(bindings.len(), 2);
+    for binding in bindings {
+        assert_eq!(binding["maxInjections"], 34);
+        assert!(
+            binding["allowedPaths"]
+                .as_sequence()
+                .expect("allowedPaths")
+                .iter()
+                .any(|path| path["match"] == "exact" && path["path"] == "/api/auth.test")
+        );
+    }
 }
 
 #[tokio::test]

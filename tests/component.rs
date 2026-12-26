@@ -6,7 +6,7 @@ mod slack_message;
 mod slack_trailer;
 
 use dekopon_chat_provider::Chat;
-use dekopon_provider_sdk::provider::{Provider, Response};
+use dekopon_provider_sdk::provider::{Provider, Request, Response};
 use dekopon_provider_sdk::{CommandRunOutcome, EffectKind, RiskLevel, provider};
 use dekopon_provider_sdk_testkit::{
     ChatSlot, Harness, HarnessError, HttpScript, Native, RequestTemplate, conformance,
@@ -353,7 +353,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     }
     assert!(root.contains("chat slack get last N"));
     assert!(root.contains(
-        "  chat slack import TS FILE_ID     import a file from a message in this thread; add --thread ROOT for a file in another thread of this conversation\n"
+        "  chat slack import TS FILE_ID     import a file from a message in this thread, or in another with --thread ROOT\n"
     ));
     assert!(root.contains(
         "\nA new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.\n"
@@ -372,15 +372,16 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
             && line.ends_with("Read, post and import files in this Slack conversation")
     }));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
-    assert!(
-        root.contains("  chat slack members               the people in this Slack conversation")
-    );
     assert!(root.contains(
-        "To mention someone in Slack, write `<@ID>` using the asker's own Slack mention of that person in this conversation or one unambiguous `chat slack members` match. If neither identifies them, ask the asker to @-mention them. Never take an id from your own earlier replies, and never make one up."
+        "  chat slack members               the people in this Slack conversation, and which one is you\n"
     ));
-    assert!(root.contains("if that misses any of the N newest, `incomplete` says which"));
+    assert!(root.contains(
+        "\nIn a Slack message, `<@U0123ABC>` is a person or an app, by id. `chat slack members` says who is who and which one is you. If you can't find out, go on with your best guess and say what you assumed.\nTo mention someone, write `<@ID>` with the id from the asker's own mention of them here or one unambiguous `members` match; if neither, ask the asker to @-mention them. Never take an id from your own earlier replies or make one up."
+    ));
+    assert!(root.contains("If a Slack `get` misses any of the N newest, `incomplete` says which."));
     assert!(root.len() < 2048, "{} bytes", root.len());
-    assert!(!root.contains("<@U") && !root.contains("<@W"));
+    let other_ids = root.replacen("<@U0123ABC>", "", 1);
+    assert!(!other_ids.contains("<@U") && !other_ids.contains("<@W"));
     let slack = help(&["slack", "--help"]);
     let import = help(&["slack", "import", "--help"]);
     for page in [&slack, &import] {
@@ -675,6 +676,50 @@ fn component_slack_members_over_budget_is_a_typed_failure_with_no_partial_roster
         .call("chat.slack.members.read", json!({"channel":"C1"}))?;
     assert_ne!(refused.status, 0);
     assert!(refused.http_calls.is_empty());
+    Ok(())
+}
+
+#[test]
+fn component_slack_members_fails_the_whole_call_when_the_grant_refuses_auth_test()
+-> Result<(), Box<dyn std::error::Error>> {
+    let members = json!({"method":"GET","path":"/api/conversations.members",
+        "query":{"allowed":["limit"]}});
+    let own = json!({"method":"GET","path":"/api/auth.test"});
+    let call = |grant: &[&Value]| -> Result<_, Box<dyn std::error::Error>> {
+        let mut run = Harness::<Chat>::get(component())
+            .settings(json!({"slackBaseUrl":"https://slack.test"}))
+            .http_sequence(
+                "slack.test",
+                [
+                    (
+                        Request::new("GET", "/api/conversations.members?limit=200")?,
+                        response(json!({"ok":true,"members":[]})),
+                    ),
+                    (
+                        Request::new("GET", "/api/auth.test")?,
+                        response(json!({"ok":true,"user_id":"UME"})),
+                    ),
+                ],
+            );
+        for template in grant {
+            run = run.template(serde_json::from_value((*template).clone())?);
+        }
+        Ok(run.call("chat.slack.members.read", json!({})))
+    };
+    let listed = call(&[&members, &own])??;
+    assert_eq!(listed.status, 0, "{}", listed.stderr);
+    let refused = call(&[&members])?;
+    assert!(
+        matches!(
+            refused,
+            Err(HarnessError::HttpExchange {
+                step: 2,
+                failure: Some(_),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
     Ok(())
 }
 
