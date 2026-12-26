@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
@@ -939,11 +940,19 @@ struct SlackMessage {
 #[derive(Deserialize)]
 struct Recognition {
     #[serde(default)]
+    user: Option<Box<RawValue>>,
+    #[serde(default)]
     latest_reply: Option<Box<RawValue>>,
     #[serde(default)]
     upload: Option<Box<RawValue>>,
     #[serde(default)]
     blocks: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct Block {
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -1239,6 +1248,7 @@ fn list_slack_threads(
     let mut seen = std::collections::BTreeSet::new();
     let mut cursor = None::<String>;
     let mut truncated = false;
+    let bot = OnceCell::new();
     for page_number in 0..THREAD_PAGES {
         let mut uri = base
             .join(&format!("/api/conversations.history?limit={THREAD_PAGE}"))
@@ -1255,10 +1265,11 @@ fn list_slack_threads(
                 messages
                     .into_iter()
                     .map(|raw| {
-                        serde_json::from_str::<SlackRoot>(raw.get())
-                            .map_err(|_| HistoryError::InvalidResponse)
+                        let root: SlackRoot = serde_json::from_str(raw.get())
+                            .map_err(|_| HistoryError::InvalidResponse)?;
+                        Ok((root, serde_json::from_str::<Recognition>(raw.get()).ok()))
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect::<Result<Vec<_>, HistoryError>>()
             })
             .transpose()?;
         if !page.ok {
@@ -1266,7 +1277,7 @@ fn list_slack_threads(
         }
         let roots = roots.ok_or(HistoryError::InvalidResponse)?;
         let length = roots.len();
-        for root in roots {
+        for (root, recognition) in roots {
             let Some(started) = timestamp(&root.ts) else {
                 return Err(HistoryError::InvalidResponse);
             };
@@ -1284,6 +1295,9 @@ fn list_slack_threads(
                 None => started,
             };
             if since.is_some_and(|since| activity <= since) {
+                continue;
+            }
+            if recognition.is_some_and(|recognition| is_own_card(&recognition, &bot, base, send)) {
                 continue;
             }
             seen.insert(started);
@@ -1314,9 +1328,20 @@ fn list_slack_threads(
     })
 }
 
-struct Reply {
-    message: Message,
-    footer_free: Option<(String, String)>,
+/// A card is never returned or counted, but it keeps its place: without it a page of cards would
+/// look empty and the reads around it would leave a gap.
+enum Reply {
+    Card,
+    Shown {
+        message: Message,
+        footer_free: Option<(String, String)>,
+    },
+}
+
+fn oldest_shown(messages: &BTreeMap<u64, Reply>) -> Option<u64> {
+    messages
+        .iter()
+        .find_map(|(at, reply)| matches!(reply, Reply::Shown { .. }).then_some(*at))
 }
 
 struct Replies {
@@ -1358,16 +1383,27 @@ impl Stretch {
         self
     }
 
+    fn shown(&self) -> usize {
+        self.messages
+            .values()
+            .filter(|reply| matches!(reply, Reply::Shown { .. }))
+            .count()
+    }
+
     fn keep_newest(&mut self, count: usize) {
-        while self.messages.len() > count {
-            if let Some((dropped, _)) = self.messages.pop_first() {
-                self.after = dropped;
+        let mut excess = self.shown().saturating_sub(count);
+        while excess > 0
+            && let Some((dropped, reply)) = self.messages.pop_first()
+        {
+            self.after = dropped;
+            if let Reply::Shown { .. } = reply {
+                excess -= 1;
             }
         }
     }
 
     fn answers(&self, wanted: usize) -> bool {
-        self.after == 0 || self.messages.len() >= wanted
+        self.after == 0 || self.shown() >= wanted
     }
 }
 
@@ -1375,6 +1411,7 @@ fn replies_page(
     thread: Option<&str>,
     limit: usize,
     after: Option<u64>,
+    bot: &OnceCell<Option<String>>,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Replies, HistoryError> {
@@ -1446,6 +1483,13 @@ fn replies_page(
         if after.is_some_and(|after| at <= after) || replies.messages.contains_key(&at) {
             continue;
         }
+        if recognition
+            .as_ref()
+            .is_some_and(|recognition| is_own_card(recognition, bot, base, send))
+        {
+            replies.messages.insert(at, Reply::Card);
+            continue;
+        }
         let upload = recognition
             .as_ref()
             .and_then(|recognition| recognition.upload.as_deref())
@@ -1476,7 +1520,7 @@ fn replies_page(
         };
         replies.messages.insert(
             at,
-            Reply {
+            Reply::Shown {
                 message,
                 footer_free,
             },
@@ -1509,7 +1553,8 @@ fn next_after(
             (_, None) => behind.midpoint(tail.after),
             (0, Some(end)) => {
                 let held = u64::try_from(tail.messages.len()).unwrap_or(aim);
-                end.saturating_sub((end - tail.after).saturating_mul(aim) / held)
+                let cards = held - u64::try_from(tail.shown()).unwrap_or(held);
+                end.saturating_sub((end - tail.after).saturating_mul(aim + cards) / held)
             }
             (_, Some(end)) => end.saturating_sub(between(end - tail.after, end - behind)),
         };
@@ -1548,7 +1593,8 @@ fn read_slack(
     let wanted = usize::from(count);
     let limit = (wanted * 4).clamp(20, 200);
     let aim = u64::try_from(wanted.midpoint(limit)).unwrap_or(u64::from(count));
-    let first = replies_page(thread, limit, None, base, send)?;
+    let bot = OnceCell::new();
+    let first = replies_page(thread, limit, None, &bot, base, send)?;
     let mut marked = first.marked;
     let mut latest = first.latest;
     let mut spacing = first.spacing().unwrap_or(0);
@@ -1566,14 +1612,14 @@ fn read_slack(
         if tail.as_ref().is_some_and(|tail| tail.answers(wanted)) {
             break;
         }
-        let held = tail.as_ref().map_or(0, |tail| tail.messages.len());
+        let held = tail.as_ref().map_or(0, Stretch::shown);
         behind.keep_newest(wanted - held);
         let after = if grown && tail.is_none() {
             behind.through
         } else {
             next_after(behind.through, tail.as_ref(), latest, spacing, aim, step)
         };
-        let page = replies_page(thread, limit, Some(after), base, send)?;
+        let page = replies_page(thread, limit, Some(after), &bot, base, send)?;
         marked |= page.marked;
         let newer = page.latest > latest;
         latest = latest.max(page.latest);
@@ -1615,15 +1661,15 @@ fn read_slack(
     }
     let (mut read, incomplete) = match tail {
         Some(tail) if tail.answers(wanted) => (tail, None),
-        Some(tail) if !tail.messages.is_empty() && grown => {
+        Some(tail) if tail.shown() > 0 && grown => {
             let reached = tail.through;
             (tail, Some(Shortfall::EndNotReached { reached }))
         }
-        Some(tail) if !tail.messages.is_empty() => {
+        Some(tail) if tail.shown() > 0 => {
             let shortfall = Shortfall::OnlyNewest {
-                held: tail.messages.len(),
+                held: tail.shown(),
                 wanted: count,
-                from: tail.messages.keys().next().copied().unwrap_or(tail.after),
+                from: oldest_shown(&tail.messages).unwrap_or(tail.after),
             };
             (tail, Some(shortfall))
         }
@@ -1633,13 +1679,16 @@ fn read_slack(
         }
     };
     read.keep_newest(wanted);
-    let truncated = read.messages.keys().next().is_some_and(|at| *at > oldest);
-    if marked && let Some(bot) = slack_bot_user(base, send) {
+    let truncated = read.after > 0;
+    if marked && let Some(bot) = bot.get_or_init(|| slack_bot_user(base, send)) {
         for reply in read.messages.values_mut() {
-            if let Some((user, answer)) = reply.footer_free.take()
+            if let Reply::Shown {
+                message,
+                footer_free: Some((user, answer)),
+            } = reply
                 && user == bot
             {
-                reply.message.text = answer;
+                message.text = std::mem::take(answer);
             }
         }
     }
@@ -1648,7 +1697,10 @@ fn read_slack(
         messages: read
             .messages
             .into_values()
-            .map(|reply| reply.message)
+            .filter_map(|reply| match reply {
+                Reply::Card => None,
+                Reply::Shown { message, .. } => Some(message),
+            })
             .collect(),
         truncated,
     })
@@ -1665,6 +1717,28 @@ fn slack_bot_user(
     }
     let identity: AuthTest = serde_json::from_slice(&response.body).ok()?;
     (identity.ok && !identity.user_id.is_empty()).then_some(identity.user_id)
+}
+
+fn is_own_card(
+    message: &Recognition,
+    bot: &OnceCell<Option<String>>,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> bool {
+    let starts_with_plan = message
+        .blocks
+        .as_deref()
+        .and_then(|blocks| serde_json::from_str::<Vec<Box<RawValue>>>(blocks.get()).ok())
+        .and_then(|blocks| serde_json::from_str::<Block>(blocks.first()?.get()).ok())
+        .is_some_and(|block| block.kind == "plan");
+    starts_with_plan
+        && message
+            .user
+            .as_deref()
+            .and_then(|user| serde_json::from_str::<String>(user.get()).ok())
+            .is_some_and(|user| {
+                bot.get_or_init(|| slack_bot_user(base, send)).as_ref() == Some(&user)
+            })
 }
 
 fn footer_free_text<'a>(message: &'a SlackMessage, footer: &str) -> Option<&'a str> {
@@ -1814,6 +1888,24 @@ mod tests {
     }
 
     fn slack_replies(thread: &[u64], uri: &str, latest_reply: bool) -> Result<Response, HttpError> {
+        slack_replies_with_cards(thread, |_| false, uri, latest_reply)
+    }
+
+    fn slack_replies_with_cards(
+        thread: &[u64],
+        card: fn(usize) -> bool,
+        uri: &str,
+        latest_reply: bool,
+    ) -> Result<Response, HttpError> {
+        let message = |index: usize| {
+            let mut message =
+                json!({"ts":slack_ts(thread[index]),"user":"U1","text":index.to_string()});
+            if card(index) {
+                message["user"] = json!(BOT);
+                message["blocks"] = json!([{"type":"plan"}]);
+            }
+            message
+        };
         let (_, query) = uri.split_once("/conversations.replies?").expect("replies");
         let mut limit = 0;
         let mut oldest = 0;
@@ -1827,16 +1919,14 @@ mod tests {
                 other => panic!("unexpected query field {other:?}"),
             }
         }
-        let mut root = json!({"ts":slack_ts(thread[0]),"user":"U1","text":"0"});
+        let mut root = message(0);
         if latest_reply {
             root["latest_reply"] = json!(slack_ts(*thread.last().expect("thread")));
         }
         let start = thread.partition_point(|at| *at <= oldest).max(1);
         let end = (start + limit - 1).min(thread.len());
         let messages: Vec<_> = std::iter::once(root)
-            .chain((start..end).map(
-                |index| json!({"ts":slack_ts(thread[index]),"user":"U1","text":index.to_string()}),
-            ))
+            .chain((start..end).map(message))
             .collect();
         response(
             200,
@@ -3212,6 +3302,241 @@ mod tests {
         }
     }
 
+    fn plan_message(user: &str, text: &str, blocks: serde_json::Value) -> serde_json::Value {
+        json!({"type":"message","user":user,"bot_id":"B_SYNTHETIC_BOT","text":text,"blocks":blocks})
+    }
+
+    fn step_card(title: &str, status: &str) -> serde_json::Value {
+        json!({"type":"plan","block_id":"dekopon-steps-1","title":title,"tasks":[
+            {"type":"task_card","task_id":"1","title":"Read the page","status":status}]})
+    }
+
+    fn cards() -> [serde_json::Value; 4] {
+        let stop = json!({"type":"actions","elements":[{"type":"button","action_id":"stop",
+            "text":{"type":"plain_text","text":"Stop"}}]});
+        [
+            plan_message(
+                BOT,
+                "4 steps \u{b7} 34s",
+                json!([step_card("4 steps \u{b7} 34s", "complete")]),
+            ),
+            plan_message(
+                BOT,
+                "Working",
+                json!([step_card("Working", "in_progress"), stop]),
+            ),
+            plan_message(
+                BOT,
+                "Stopped \u{b7} 2 steps \u{b7} 9s",
+                json!([step_card("Stopped \u{b7} 2 steps \u{b7} 9s", "error")]),
+            ),
+            plan_message(
+                BOT,
+                "Checklist",
+                json!([{"type":"plan","title":"Checklist","tasks":[]}]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn native_slack_get_leaves_out_every_progress_card_and_keeps_the_answers_around_them() {
+        let mut page = vec![json!({"user":"U_SYNTHETIC_HUMAN","text":"question"})];
+        for (index, card) in cards().into_iter().enumerate() {
+            page.push(card);
+            page.push(reply(
+                BOT,
+                false,
+                &format!("answer {index}"),
+                json!({"type":"divider"}),
+            ));
+        }
+        page.push(reply(
+            BOT,
+            true,
+            &format!("Synthetic answer. {FOOTER}"),
+            marked(),
+        ));
+        let (result, calls) = read_page(page, response(200, identity()));
+        assert_eq!(calls, [REPLIES, AUTH_TEST]);
+        let result = result.expect("thread with cards");
+        assert_eq!(
+            result
+                .messages
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "question",
+                "answer 0",
+                "answer 1",
+                "answer 2",
+                "answer 3",
+                "Synthetic answer."
+            ]
+        );
+        assert_eq!(result.messages[5].assets.len(), 1);
+        assert!(!result.truncated);
+    }
+
+    #[test]
+    fn native_slack_get_keeps_plan_blocks_of_others_and_text_that_looks_like_a_card() {
+        let title = "4 steps \u{b7} 34s";
+        let plan = step_card(title, "complete");
+        let rich = json!({"type":"rich_text","elements":[]});
+        let page = vec![
+            plan_message("U_SYNTHETIC_HUMAN", title, json!([plan])),
+            plan_message("U_OTHER_BOT", title, json!([plan])),
+            json!({"text":title,"blocks":[plan]}),
+            json!({"user":"U_SYNTHETIC_HUMAN","text":title}),
+            plan_message(BOT, title, json!([rich, plan])),
+            plan_message(BOT, title, json!([])),
+            plan_message(BOT, title, json!({"type":"plan"})),
+            plan_message(BOT, title, json!([{"type":["plan"]}])),
+        ];
+        let sent = page.len();
+        let (result, calls) = read_page(page, response(200, identity()));
+        assert_eq!(calls, [REPLIES, AUTH_TEST]);
+        let result = result.expect("lookalikes");
+        assert_eq!(result.messages.len(), sent);
+        assert!(result.messages.iter().all(|message| message.text == title));
+    }
+
+    #[test]
+    fn native_slack_get_keeps_cards_when_slack_does_not_say_who_the_bot_is() {
+        for auth in [
+            response(200, json!({"ok":false,"error":"invalid_auth"})),
+            Err(HttpError {
+                code: HttpErrorCode::Denied,
+                message: "no request template matched".into(),
+            }),
+        ] {
+            let (result, calls) = read_page(cards().into(), auth);
+            assert_eq!(calls, [REPLIES, AUTH_TEST]);
+            assert_eq!(result.expect("unknown identity").messages.len(), 4);
+        }
+    }
+
+    fn read_with_cards(
+        messages: &[u64],
+        card: fn(usize) -> bool,
+        count: u8,
+        thread: Option<&str>,
+        latest_reply: bool,
+    ) -> (History, Vec<String>) {
+        let mut calls = Vec::new();
+        let result = read_slack(count, thread, &SLACK, &mut |request| {
+            calls.push(request.uri.clone());
+            if request.uri == AUTH_TEST {
+                return response(200, identity());
+            }
+            let uri = match thread {
+                Some(thread) => request.uri.replace(&format!("ts={thread}&"), ""),
+                None => request.uri,
+            };
+            slack_replies_with_cards(messages, card, &uri, latest_reply)
+        })
+        .expect("history");
+        assert!(calls.len() <= SLACK_REQUESTS as usize, "{calls:#?}");
+        assert!(
+            calls.iter().filter(|uri| *uri == AUTH_TEST).count() <= 1,
+            "{calls:#?}"
+        );
+        (result, calls)
+    }
+
+    type Layout = (&'static str, &'static [u8], fn(usize) -> bool);
+
+    #[test]
+    fn native_slack_get_last_counts_only_messages_that_are_not_cards() {
+        let layouts: [Layout; 5] = [
+            ("a card between every two", &[1, 5, 30, 100], |index| {
+                index % 2 == 1
+            }),
+            ("a card first and last", &[1, 5, 30, 100], |index| {
+                index % 2 == 0 || index == 11
+            }),
+            ("three cards after each", &[1, 5, 30], |index| {
+                index % 4 != 0
+            }),
+            ("runs of 25 cards", &[1, 5, 30, 100], |index| {
+                index % 50 >= 25
+            }),
+            ("a first page of cards", &[1, 5, 30, 100], |index| {
+                index < 20
+            }),
+        ];
+        for (layout, counts, card) in layouts {
+            for (length, pace) in [12_u64, 45, 450, 5000]
+                .into_iter()
+                .flat_map(|length| PACES.map(|pace| (length, pace)))
+            {
+                let messages = thread(length, pace);
+                let others: Vec<_> = (0..messages.len()).filter(|index| !card(*index)).collect();
+                for (count, thread) in counts
+                    .iter()
+                    .flat_map(|count| [None, Some("1760000000.000100")].map(|ts| (*count, ts)))
+                {
+                    let (result, calls) = read_with_cards(&messages, card, count, thread, true);
+                    let case = format!("last {count} of {length}, {layout}, {pace:?}: {calls:#?}");
+                    let first = others.len().saturating_sub(count.into());
+                    assert!(result.incomplete.is_none(), "{case}");
+                    assert_eq!(positions(&result), others[first..], "{case}");
+                    assert_eq!(result.truncated, first > 0, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_slack_shortfall_in_a_thread_full_of_cards_counts_only_the_returned_messages() {
+        let card = |index: usize| !index.is_multiple_of(4);
+        let (mut newest_only, mut older_only) = (0, 0);
+        for (pace, latest_reply) in PACES.into_iter().flat_map(|p| [(p, true), (p, false)]) {
+            let messages = thread(5000, pace);
+            let (result, calls) = read_with_cards(&messages, card, 100, None, latest_reply);
+            let case = format!("{pace:?}, latest_reply {latest_reply}: {calls:#?}");
+            let read = positions(&result);
+            assert!(read.is_sorted_by(|a, b| a + 4 == *b), "{case}: {read:?}");
+            let newest = read.last() == Some(&4996);
+            match result.incomplete {
+                None => assert!(newest && read.len() == 100, "{case}: {read:?}"),
+                Some(Shortfall::OnlyNewest { held, wanted, from }) => {
+                    newest_only += 1;
+                    assert!(newest && read.len() < 100, "{case}: {read:?}");
+                    assert_eq!((held, wanted), (read.len(), 100), "{case}");
+                    assert_eq!(from, messages[read[0]], "{case}");
+                }
+                Some(Shortfall::EndNotReached { reached }) => {
+                    older_only += 1;
+                    assert!(!newest, "{case}: {read:?}");
+                    assert!(
+                        (messages[read[read.len() - 1]]..messages[4996]).contains(&reached),
+                        "{case}"
+                    );
+                }
+            }
+        }
+        assert!(newest_only > 0 && older_only > 0);
+    }
+
+    #[test]
+    fn native_slack_get_reads_past_a_long_run_of_cards_and_says_when_it_cannot() {
+        for pace in PACES {
+            let messages = thread(140, pace);
+            let (result, calls) = read_with_cards(&messages, |index| index >= 100, 5, None, true);
+            assert!(result.incomplete.is_none(), "{pace:?}: {calls:#?}");
+            assert_eq!(positions(&result), [95, 96, 97, 98, 99], "{pace:?}");
+            assert!(result.truncated);
+        }
+        let messages = thread(5000, Pace::Steady);
+        let (result, _) = read_with_cards(&messages, |index| index >= 10, 5, None, true);
+        assert!(result.messages.is_empty() && result.truncated);
+        assert!(matches!(
+            result.incomplete,
+            Some(Shortfall::EndNotReached { .. })
+        ));
+    }
+
     const HISTORY: &str = "https://slack.com/api/conversations.history?limit=100";
 
     fn root(ts: &str, replies: u64, latest: Option<&str>, text: &str) -> serde_json::Value {
@@ -3315,6 +3640,83 @@ mod tests {
             json!([{"ts":"1760000100.000000","replies":3,
                 "latest_reply":"1760000400.000000","text":"moving thread"}])
         );
+    }
+
+    fn carded(ts: &str, user: &str, text: &str) -> serde_json::Value {
+        let mut message = root(ts, 0, None, text);
+        message["user"] = json!(user);
+        message["blocks"] = json!([step_card(text, "complete")]);
+        message
+    }
+
+    fn listed_ts(
+        since: Option<&str>,
+        pages: &[Vec<serde_json::Value>],
+        auth: serde_json::Value,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut calls = Vec::new();
+        let mut read = 0;
+        let listed = list_slack_threads(since, &SLACK, &mut |request| {
+            calls.push(request.uri.clone());
+            if request.uri == AUTH_TEST {
+                return response(200, auth.clone());
+            }
+            read += 1;
+            response(
+                200,
+                json!({"ok":true,"has_more":read < pages.len(),
+                    "response_metadata":{"next_cursor":"next"},"messages":pages[read - 1]}),
+            )
+        })
+        .expect("listing");
+        (listed.threads.into_iter().map(|t| t.ts).collect(), calls)
+    }
+
+    #[test]
+    fn native_slack_threads_leave_out_only_the_bots_own_cards_after_one_auth_test() {
+        let title = "4 steps \u{b7} 34s";
+        let mut card_with_replies = carded("1760000008.000000", BOT, title);
+        card_with_replies["reply_count"] = json!(2);
+        card_with_replies["latest_reply"] = json!("1760000010.000000");
+        let mut odd_blocks = root("1760000004.000000", 0, None, title);
+        odd_blocks["blocks"] = json!({"type":"plan"});
+        let mut odd_user = carded("1760000003.000000", BOT, title);
+        odd_user["user"] = json!(42);
+        let mut answer = root("1760000002.000000", 0, None, "answer");
+        answer["user"] = json!(BOT);
+        let pages = [
+            vec![carded("1760000009.000000", BOT, title), card_with_replies],
+            vec![
+                carded("1760000007.000000", "U_OTHER_BOT", title),
+                root("1760000006.000000", 0, None, title),
+                carded("1760000005.000000", BOT, title),
+            ],
+            vec![odd_blocks, odd_user, answer],
+        ];
+        let (listed, calls) = listed_ts(None, &pages, identity());
+        assert_eq!(
+            listed,
+            [
+                "1760000007.000000",
+                "1760000006.000000",
+                "1760000004.000000",
+                "1760000003.000000",
+                "1760000002.000000"
+            ]
+        );
+        let more = format!("{HISTORY}&cursor=next");
+        assert_eq!(calls, [HISTORY, AUTH_TEST, &more, &more]);
+    }
+
+    #[test]
+    fn native_slack_threads_keep_cards_of_an_unknown_bot_and_ask_nothing_about_filtered_ones() {
+        let pages = [vec![carded("1760000009.000000", BOT, "Working")]];
+        let (listed, calls) = listed_ts(None, &pages, json!({"ok":false,"error":"invalid_auth"}));
+        assert_eq!(listed, ["1760000009.000000"]);
+        assert_eq!(calls, [HISTORY, AUTH_TEST]);
+        let (listed, calls) = listed_ts(Some("1760000010.000000"), &pages, identity());
+        assert!(listed.is_empty());
+        assert_eq!(calls, [HISTORY]);
     }
 
     #[test]
