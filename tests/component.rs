@@ -404,7 +404,22 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
         CommandRunOutcome::Proposed { capability, .. }
             if capability.as_str() == "chat.slack.threads.import"
     ));
-    for page in [&root, &slack, &import] {
+    let threads = help(&["slack", "threads", "--help"]);
+    assert!(threads.contains(
+        "\nA first message that ends with `[first 280 of N characters]` is cut. `get thread` shows up to 4096 characters of it when COUNT is at least one more than the thread's `replies`."
+    ));
+    let example = threads
+        .lines()
+        .find_map(|line| line.strip_prefix("  chat "))
+        .expect("a way to read the whole message");
+    let argv = example.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    assert!(matches!(
+        provider::command::<Chat>(&argv, false),
+        CommandRunOutcome::Proposed { capability, input, secret_use: None }
+            if capability.as_str() == "chat.slack.threads.read"
+                && input == json!({"thread": {"ts": "1760000000.000100", "count": 20}})
+    ));
+    for page in [&root, &slack, &import, &threads] {
         assert!(!page.contains("image"), "{page}");
     }
     for (words, verb) in [

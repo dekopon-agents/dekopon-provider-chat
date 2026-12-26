@@ -58,6 +58,11 @@ Example, for a file in another thread:
   chat slack get thread 1760000000.000100 last 20
   chat slack import --thread 1760000000.000100 1760000000.000200 F0123ABCD";
 
+const THREADS_HELP: &str = "\
+A first message that ends with `[first 280 of N characters]` is cut. `get thread` shows up to 4096 characters of it when COUNT is at least one more than the thread's `replies`. COUNT stops at 100, so in a longer thread it may be out of reach.
+Example, for a thread with 19 replies:
+  chat slack get thread 1760000000.000100 last 20";
+
 #[derive(Parser)]
 #[command(name = "chat", version, about = <Chat as Provider>::DESCRIPTION, after_help = CHAT_HELP, subcommand_required = true)]
 pub struct Args {
@@ -87,6 +92,7 @@ enum SlackAction {
         selection: SlackSelection,
     },
     /// List this conversation's threads, newest activity first
+    #[command(after_help = THREADS_HELP)]
     Threads {
         /// Only threads with activity after this Slack timestamp
         #[arg(long, value_name = "TS")]
@@ -1196,17 +1202,26 @@ fn bounded(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 
-fn message_text(value: &str) -> String {
+fn shortened(value: &str, max: usize, mark: impl FnOnce(usize) -> String) -> String {
     let mut chars = value.chars();
-    let prefix: String = chars.by_ref().take(MAX_TEXT).collect();
+    let prefix: String = chars.by_ref().take(max).collect();
     let remaining = chars.count();
     if remaining == 0 {
         return prefix;
     }
-    let total = MAX_TEXT + remaining;
-    format!(
-        "{prefix}\n[this read shows the first {MAX_TEXT} of {total} characters; the chat has the rest]"
-    )
+    format!("{prefix}\n[{}]", mark(max + remaining))
+}
+
+fn message_text(value: &str) -> String {
+    shortened(value, MAX_TEXT, |total| {
+        format!("this read shows the first {MAX_TEXT} of {total} characters; the chat has the rest")
+    })
+}
+
+fn root_text(value: &str) -> String {
+    shortened(value, ROOT_TEXT, |total| {
+        format!("first {ROOT_TEXT} of {total} characters")
+    })
 }
 
 fn timestamp(ts: &str) -> Option<(u64, u64)> {
@@ -1366,7 +1381,7 @@ fn list_slack_threads(
                     ts: bounded(&root.ts, 64),
                     replies: root.reply_count,
                     latest_reply: latest_reply.map(|latest| bounded(&latest, 64)),
-                    text: bounded(&root.text, ROOT_TEXT),
+                    text: root_text(&root.text),
                 },
             ));
         }
@@ -3778,16 +3793,36 @@ mod tests {
     }
 
     #[test]
-    fn native_slack_threads_bound_the_root_text() {
-        let long = "a".repeat(ROOT_TEXT * 2);
-        let listed = list_slack_threads(None, &SLACK, &mut |_| {
-            response(
-                200,
-                json!({"ok":true,"messages":[root("1760000000.000001", 0, None, &long)]}),
-            )
-        })
-        .expect("listing");
-        assert_eq!(listed.threads[0].text.chars().count(), ROOT_TEXT);
+    fn native_slack_threads_mark_only_a_root_text_they_cut_with_its_length() {
+        let whole = "a".repeat(280);
+        for (text, expected) in [
+            (whole.clone(), whole.clone()),
+            ("\u{e9}".repeat(280), "\u{e9}".repeat(280)),
+            (
+                "a".repeat(281),
+                format!("{whole}\n[first 280 of 281 characters]"),
+            ),
+            (
+                "a".repeat(5000),
+                format!("{whole}\n[first 280 of 5000 characters]"),
+            ),
+            (
+                format!("{}\u{1f34a}\u{e9}\u{1f34a}", "a".repeat(279)),
+                format!(
+                    "{}\u{1f34a}\n[first 280 of 282 characters]",
+                    "a".repeat(279)
+                ),
+            ),
+        ] {
+            let listed = list_slack_threads(None, &SLACK, &mut |_| {
+                response(
+                    200,
+                    json!({"ok":true,"messages":[root("1760000000.000001", 0, None, &text)]}),
+                )
+            })
+            .expect("listing");
+            assert_eq!(listed.threads[0].text, expected);
+        }
     }
 
     #[test]
