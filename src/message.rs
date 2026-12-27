@@ -8,13 +8,30 @@ use serde::{Deserialize, Serialize};
 
 use super::{Chat, SLACK_TS_PATTERN, canonical_ts};
 
+pub(super) const POST_HELP: &str =
+    "Post TEXT, or only the files queued for your reply, in this conversation";
+
 #[derive(Subcommand)]
-pub(super) enum MessageAction {
-    /// Post TEXT, or only the files queued for your reply, in this conversation
-    Post {
-        #[arg(allow_hyphen_values = true)]
-        text: Option<String>,
-    },
+pub(super) enum PostAction {
+    #[command(about = POST_HELP)]
+    Post(PostInput),
+}
+
+impl PostAction {
+    pub(super) fn propose<C: Capability<Provider = Chat, Input = PostInput>>(
+        self,
+        stdin_piped: bool,
+    ) -> Result<Proposal<Chat>, Usage> {
+        let Self::Post(input) = self;
+        let proposal = input.check().map(|()| Proposal::to::<C>(input));
+        checked(C::NAME, proposal, stdin_piped)
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum SlackAction {
+    #[command(flatten)]
+    Post(PostAction),
     /// Replace the text of a message you posted in this conversation
     Edit {
         ts: String,
@@ -27,21 +44,34 @@ pub(super) enum MessageAction {
     Permalink { ts: String },
 }
 
-pub(super) fn propose(action: MessageAction, stdin_piped: bool) -> Result<Proposal<Chat>, Usage> {
-    let (verb, proposal) = match action {
-        MessageAction::Post { text } => ("post", PostInput { text }.checked()),
-        MessageAction::Edit { ts, text } => ("edit", EditInput { ts, text }.checked()),
-        MessageAction::Delete { ts } => ("delete", MessageRef { ts }.checked_as::<Delete>()),
-        MessageAction::Permalink { ts } => {
-            ("permalink", MessageRef { ts }.checked_as::<Permalink>())
+pub(super) fn propose_slack(
+    action: SlackAction,
+    stdin_piped: bool,
+) -> Result<Proposal<Chat>, Usage> {
+    let (name, proposal) = match action {
+        SlackAction::Post(post) => return post.propose::<SlackPost>(stdin_piped),
+        SlackAction::Edit { ts, text } => (Edit::NAME, EditInput { ts, text }.checked()),
+        SlackAction::Delete { ts } => (Delete::NAME, MessageRef { ts }.checked_as::<Delete>()),
+        SlackAction::Permalink { ts } => {
+            (Permalink::NAME, MessageRef { ts }.checked_as::<Permalink>())
         }
     };
+    checked(name, proposal, stdin_piped)
+}
+
+fn checked(
+    name: &str,
+    proposal: Result<Proposal<Chat>, MessageError>,
+    stdin_piped: bool,
+) -> Result<Proposal<Chat>, Usage> {
+    let command = || name.replace('.', " ");
     if stdin_piped {
         return Err(Usage::new(format!(
-            "chat slack message {verb}: pass TEXT as an argument; stdin is not read"
+            "chat {}: pass TEXT as an argument; stdin is not read",
+            command()
         )));
     }
-    proposal.map_err(|error| Usage::new(format!("chat slack message {verb}: {error}")))
+    proposal.map_err(|error| Usage::new(format!("chat {}: {error}", command())))
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -81,9 +111,10 @@ fn check_text(text: &str) -> Result<(), MessageError> {
     }
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(clap::Args, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PostInput {
+    #[arg(allow_hyphen_values = true)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     text: Option<String>,
@@ -92,11 +123,6 @@ pub struct PostInput {
 impl PostInput {
     fn check(&self) -> Result<(), MessageError> {
         self.text.as_deref().map_or(Ok(()), check_text)
-    }
-
-    fn checked(self) -> Result<Proposal<Chat>, MessageError> {
-        self.check()?;
-        Ok(Proposal::to::<Post>(self))
     }
 }
 
@@ -137,23 +163,34 @@ impl MessageRef {
     }
 }
 
-pub struct Post;
+macro_rules! post_capability {
+    ($post:ident, $name:literal, $service:literal) => {
+        pub struct $post;
 
-impl Capability for Post {
-    type Provider = Chat;
-    const NAME: &'static str = "slack.message.post";
-    const DESCRIPTION: &'static str =
-        "Post text or the queued reply files in the current Slack conversation";
-    const EFFECT: EffectKind = EffectKind::ExternalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
-    type Input = PostInput;
-    type Needs = ();
-    type Error = MessageError;
+        impl Capability for $post {
+            type Provider = Chat;
+            const NAME: &'static str = $name;
+            const DESCRIPTION: &'static str = concat!(
+                "Post text or the queued reply files in the current ",
+                $service,
+                " conversation"
+            );
+            const EFFECT: EffectKind = EffectKind::ExternalWrite;
+            const RISK: RiskLevel = RiskLevel::Medium;
+            type Input = PostInput;
+            type Needs = ();
+            type Error = MessageError;
 
-    fn run(input: Self::Input, (): (), _out: &mut Stdout) -> Result<(), Self::Error> {
-        input.check()
-    }
+            fn run(input: Self::Input, (): (), _out: &mut Stdout) -> Result<(), Self::Error> {
+                input.check()
+            }
+        }
+    };
 }
+
+post_capability!(SlackPost, "slack.message.post", "Slack");
+post_capability!(DiscordPost, "discord.message.post", "Discord");
+post_capability!(WhatsAppPost, "whatsapp.message.post", "WhatsApp");
 
 pub struct Edit;
 
