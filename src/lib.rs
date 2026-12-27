@@ -1,5 +1,5 @@
+mod message;
 mod slack_canvas;
-mod slack_message;
 mod slack_trailer;
 
 use clap::{Parser, Subcommand};
@@ -35,19 +35,21 @@ const DISCORD_ANSWER_COLOR: u32 = 0xf28c28;
 const SLACK_TS_PATTERN: &str = r"^[1-9][0-9]{9}\.[0-9]{6}$";
 
 const CHAT_HELP: &str = "\
-  chat slack get last N            the N newest messages (1-100) of this Slack thread
+  chat slack get last N            newest messages in this thread (1-100)
   chat slack threads [--since TS]  this Slack conversation's threads, newest activity first
   chat slack get thread TS last N  the N newest messages (1-100) of thread TS here
   chat slack import TS FILE_ID     import a file from a message in this thread, or in another with --thread ROOT
-  chat slack canvas read TS FILE_ID  a Slack canvas in this thread as Markdown
+  chat slack canvas read TS FILE_ID  thread canvas as Markdown
   chat slack members               the people in this Slack conversation, and which one is you
-  chat slack message post [TEXT]   post TEXT, or only the files queued for your reply, here
+  chat slack message post [TEXT]   TEXT or queued reply files
   chat slack message edit TS TEXT  replace the text of your message TS
   chat slack message delete TS     delete your message TS
-  chat slack message permalink TS  a link to message TS in this conversation
+  chat slack message permalink TS  link to message TS here
 A new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.
 If a Slack `get` misses any of the N newest, `incomplete` says which.
-  chat discord get last N          the N newest messages (1-100) of this Discord conversation
+  chat discord get last N          newest messages here (1-100)
+  chat discord message post [TEXT]  in this conversation
+  chat whatsapp message post [TEXT] in this conversation
 In a one-to-one direct message you need no mention and no `follow`.
 In a Slack message, `<@U0123ABC>` is a person or an app, by id. `chat slack members` says who is who and which one is you. If you can't find out, go on with your best guess and say what you assumed.
 To mention someone, write `<@ID>` with the id from the asker's own mention of them here or one unambiguous `members` match; if neither, ask the asker to @-mention them. Never take an id from your own earlier replies or make one up.";
@@ -77,10 +79,22 @@ enum Platform {
         #[command(subcommand)]
         action: SlackAction,
     },
-    /// Read this Discord conversation
+    /// Read and post here
+    #[command(
+        after_help = r#"Send a separate message: chat discord message post "Build finished""#
+    )]
     Discord {
         #[command(subcommand)]
-        action: Action,
+        action: DiscordAction,
+    },
+    /// Post here
+    #[command(
+        name = "whatsapp",
+        after_help = r#"Send a separate message: chat whatsapp message post "Build finished""#
+    )]
+    WhatsApp {
+        #[command(subcommand)]
+        action: PostCommands,
     },
 }
 
@@ -119,7 +133,7 @@ enum SlackAction {
     /// Post in this conversation, or edit, delete or link a message here
     Message {
         #[command(subcommand)]
-        action: slack_message::MessageAction,
+        action: message::SlackAction,
     },
 }
 
@@ -136,12 +150,20 @@ enum SlackSelection {
 }
 
 #[derive(Subcommand)]
-enum Action {
+enum DiscordAction {
     /// Read recent messages
     Get {
         #[command(subcommand)]
         selection: Selection,
     },
+    #[command(flatten)]
+    Post(PostCommands),
+}
+
+#[derive(Subcommand)]
+enum PostCommands {
+    #[command(subcommand, about = message::POST_HELP)]
+    Message(message::PostAction),
 }
 
 #[derive(Subcommand)]
@@ -155,7 +177,7 @@ pub struct Chat;
 impl Provider for Chat {
     const ID: &'static str = "chat";
     const COMMAND_WORDS: &'static [&'static str] = &["chat"];
-    const DESCRIPTION: &'static str = "Read text from, and post in, an attested chat conversation";
+    const DESCRIPTION: &'static str = "Read and post in this conversation";
     type Args = Args;
     type Capabilities = (
         SlackHistory,
@@ -165,11 +187,13 @@ impl Provider for Chat {
         SlackMembers,
         slack_canvas::SlackCanvasLocate,
         slack_canvas::SlackCanvasRead,
-        slack_message::Post,
-        slack_message::Edit,
-        slack_message::Delete,
-        slack_message::Permalink,
+        message::SlackPost,
+        message::Edit,
+        message::Delete,
+        message::Permalink,
         SlackThreadsImport,
+        message::DiscordPost,
+        message::WhatsAppPost,
     );
 
     fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
@@ -255,15 +279,21 @@ impl Provider for Chat {
             } => slack_canvas::propose(action, stdin_piped),
             Platform::Slack {
                 action: SlackAction::Message { action },
-            } => slack_message::propose(action, stdin_piped),
+            } => message::propose_slack(action, stdin_piped),
             Platform::Discord {
                 action:
-                    Action::Get {
+                    DiscordAction::Get {
                         selection: Selection::Last { count },
                     },
             } => Ok(Proposal::to::<DiscordHistory>(HistoryInput {
                 count: proposed_count(count)?,
             })),
+            Platform::Discord {
+                action: DiscordAction::Post(PostCommands::Message(post)),
+            } => post.propose::<message::DiscordPost>(stdin_piped),
+            Platform::WhatsApp {
+                action: PostCommands::Message(post),
+            } => post.propose::<message::WhatsAppPost>(stdin_piped),
         }
     }
 }

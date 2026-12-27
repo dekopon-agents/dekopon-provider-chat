@@ -1,7 +1,7 @@
+#[path = "component/message.rs"]
+mod message;
 #[path = "component/slack_canvas.rs"]
 mod slack_canvas;
-#[path = "component/slack_message.rs"]
-mod slack_message;
 #[path = "component/slack_trailer.rs"]
 mod slack_trailer;
 
@@ -31,7 +31,7 @@ fn response(body: Value) -> Response {
 fn history_is_read_only_and_slack_import_is_local() {
     let manifest = provider::manifest::<Chat>().expect("manifest");
     assert_eq!(<Chat as Provider>::COMMAND_WORDS, &["chat"]);
-    assert_eq!(manifest.capabilities.len(), 12);
+    assert_eq!(manifest.capabilities.len(), 14);
     assert_eq!(
         manifest.capabilities[0].id.as_str(),
         "chat.slack.history.read"
@@ -344,7 +344,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     };
     let root = help(&["--help"]);
     assert!(root.contains(<Chat as Provider>::DESCRIPTION));
-    for verb in ["slack", "discord"] {
+    for verb in ["slack", "discord", "whatsapp"] {
         assert!(root.lines().any(|line| {
             line.trim_start()
                 .strip_prefix(verb)
@@ -360,6 +360,27 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     ));
     assert!(root.contains("chat slack canvas read TS FILE_ID"));
     assert!(root.contains("chat discord get last N"));
+    for service in ["discord", "whatsapp"] {
+        let command = format!("chat {service} message post");
+        assert!(
+            root.lines()
+                .any(|line| line.contains(&format!("{command} [TEXT]"))
+                    && line.ends_with("in this conversation"))
+        );
+        let page = help(&[service, "--help"]);
+        assert!(page.contains(&format!(r#"{command} "Build finished""#)));
+        let message = help(&[service, "message", "--help"]);
+        for (page, verb) in [(&page, "message"), (&message, "post")] {
+            assert!(page.lines().any(|line| line.trim_start().starts_with(verb)
+                && line.ends_with(
+                    "Post TEXT, or only the files queued for your reply, in this conversation"
+                )));
+        }
+        assert!(
+            help(&[service, "message", "post", "--help"])
+                .contains(&format!("Usage: {command} [TEXT]"))
+        );
+    }
     assert!(root.contains(
         "  chat slack threads [--since TS]  this Slack conversation's threads, newest activity first\n"
     ));
