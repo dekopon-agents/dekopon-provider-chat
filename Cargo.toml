@@ -19,6 +19,7 @@ clap = { version = "=4.6.6", features = ["derive"] }
 schemars = "=1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
+url = "2.5.9"
 
 [dev-dependencies]
 dekopon-provider-sdk-testkit = "=0.133.0"
