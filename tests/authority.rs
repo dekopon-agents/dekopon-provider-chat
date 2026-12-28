@@ -1,3 +1,5 @@
+mod fixtures;
+
 use dekopon_broker::{AttestorGrant, IdentityDirectory};
 use dekopon_chat_provider::Chat;
 use dekopon_core::{AttestedSubject, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject};
@@ -7,53 +9,38 @@ use dekopon_policy::{
 };
 use dekopon_provider_sdk::provider;
 use dekopon_provider_sdk::{CommandRunOutcome, EffectKind};
+use fixtures::{TestResult, broker_fixture};
 
-fn broker_fixture() -> serde_yaml_ng::Value {
-    serde_yaml_ng::from_str(include_str!("fixtures/broker.yaml")).expect("valid broker fixture")
-}
-
-fn fixture_secret_world(world: PolicyWorld) -> PolicyWorld {
-    world.with_secrets(
-        [
-            "slack-history",
-            "slack-history-agent",
-            "slack-threads",
-            "slack-threads-agent",
-            "slack-roster",
-            "slack-roster-agent",
-            "discord-history",
-            "discord-history-agent",
-            "slack-canvas-locate",
-            "slack-canvas-read",
-        ]
-        .map(|name| {
-            format!("drn:secret:chat/{name}")
-                .parse()
-                .expect("fixture secret")
-        }),
-    )
-}
-
-fn fixture_world() -> PolicyWorld {
-    let capabilities = provider::manifest::<Chat>()
-        .expect("fixture provider manifest")
+fn fixture_world() -> TestResult<PolicyWorld> {
+    let provider: ProviderId = "chat".parse()?;
+    let capabilities = provider::manifest::<Chat>()?
         .capabilities
         .into_iter()
         .map(|capability| capability.id)
-        .chain(["chat.send".parse().expect("future post action")])
-        .map(|capability| (capability, "chat".parse().expect("provider")));
-    fixture_secret_world(
-        PolicyWorld::new(
-            ["test-user", "other-user"].map(|name| name.parse().expect("principal")),
-            capabilities,
-        )
-        .expect("policy world"),
-    )
+        .chain(["chat.send".parse()?])
+        .map(|capability| (capability, provider.clone()));
+    let world = PolicyWorld::new(["test-user".parse()?, "other-user".parse()?], capabilities)?;
+    let secrets = [
+        "slack-history",
+        "slack-history-agent",
+        "slack-threads",
+        "slack-threads-agent",
+        "slack-roster",
+        "slack-roster-agent",
+        "discord-history",
+        "discord-history-agent",
+        "slack-canvas-locate",
+        "slack-canvas-read",
+    ]
+    .into_iter()
+    .map(|name| format!("drn:secret:chat/{name}").parse())
+    .collect::<Result<Vec<_>, _>>()?;
+    Ok(world.with_secrets(secrets))
 }
 
 #[test]
-fn attested_mapped_subjects_pass_invocation_authority_gates() {
-    let fixture = broker_fixture();
+fn attested_mapped_subjects_pass_invocation_authority_gates() -> TestResult {
+    let fixture = broker_fixture()?;
     let grant: AttestorGrant =
         serde_yaml_ng::from_value(fixture["identities"][0]["attestor"].clone())
             .expect("attestor grant");
@@ -73,7 +60,7 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() {
         ),
     ])
     .expect("fixture identity mapping");
-    let engine = PolicyEngine::new(include_str!("fixtures/policies.cedar"), &fixture_world())
+    let engine = PolicyEngine::new(include_str!("fixtures/policies.cedar"), &fixture_world()?)
         .expect("policy");
     for (subject, transport, action) in [
         (
@@ -126,14 +113,15 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() {
         "unmapped namespace must not become an attestation"
     );
     assert!(directory.resolve(&foreign).is_none());
+    Ok(())
 }
 
 #[test]
-fn cedar_allows_only_the_matching_transport_and_read_action() {
-    let fixture = broker_fixture();
+fn cedar_allows_only_the_matching_transport_and_read_action() -> TestResult {
+    let fixture = broker_fixture()?;
     let principal: PrincipalId = "test-user".parse().expect("principal");
     let provider: ProviderId = "chat".parse().expect("provider");
-    let engine = PolicyEngine::new(include_str!("fixtures/policies.cedar"), &fixture_world())
+    let engine = PolicyEngine::new(include_str!("fixtures/policies.cedar"), &fixture_world()?)
         .expect("broker policy");
     for (action, transport) in [
         ("chat.slack.history.read", "slack.test"),
@@ -196,10 +184,11 @@ fn cedar_allows_only_the_matching_transport_and_read_action() {
             .len(),
         10
     );
+    Ok(())
 }
 
 #[test]
-fn threads_read_is_granted_separately_from_history_read() {
+fn threads_read_is_granted_separately_from_history_read() -> TestResult {
     let principal: PrincipalId = "test-user".parse().expect("principal");
     let provider: ProviderId = "chat".parse().expect("provider");
     let authorize = |engine: &PolicyEngine, action: &str, transport: &str| {
@@ -222,7 +211,7 @@ fn threads_read_is_granted_separately_from_history_read() {
             .allowed
     };
     let policies = include_str!("fixtures/policies.cedar");
-    let full = PolicyEngine::new(policies, &fixture_world()).expect("fixture policy");
+    let full = PolicyEngine::new(policies, &fixture_world()?).expect("fixture policy");
     assert!(authorize(&full, "chat.slack.threads.read", "slack.test"));
     assert!(!authorize(&full, "chat.slack.threads.read", "discord.test"));
     assert!(authorize(&full, "chat.slack.members.read", "slack.test"));
@@ -234,7 +223,7 @@ fn threads_read_is_granted_separately_from_history_read() {
         .join("\n\n");
     assert!(history_only.contains("chat.slack.history.read"));
     let history_only =
-        PolicyEngine::new(&history_only, &fixture_world()).expect("history-only policy");
+        PolicyEngine::new(&history_only, &fixture_world()?).expect("history-only policy");
     assert!(authorize(
         &history_only,
         "chat.slack.history.read",
@@ -245,17 +234,18 @@ fn threads_read_is_granted_separately_from_history_read() {
         "chat.slack.threads.read",
         "slack.test"
     ));
+    Ok(())
 }
 
 const LOCATE: &str = "chat.slack.canvas.locate";
 const READ: &str = "chat.slack.canvas.read";
 
-fn canvas_request(action: &str) -> PolicyRequest {
-    PolicyRequest {
-        principal: "test-user".parse().expect("principal"),
+fn canvas_request(action: &str) -> TestResult<PolicyRequest> {
+    Ok(PolicyRequest {
+        principal: "test-user".parse()?,
         target: PolicyTarget::Capability {
-            capability: action.parse().expect("capability"),
-            provider: "chat".parse().expect("provider"),
+            capability: action.parse()?,
+            provider: "chat".parse()?,
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
         },
@@ -271,15 +261,16 @@ fn canvas_request(action: &str) -> PolicyRequest {
             }),
             ..Default::default()
         },
-    }
+    })
 }
 
 #[test]
-fn canvas_capabilities_require_the_scoped_principal_agent_transport_and_attested_thread() {
+fn canvas_capabilities_require_the_scoped_principal_agent_transport_and_attested_thread()
+-> TestResult {
     let policies = include_str!("fixtures/policies.cedar");
-    let engine = PolicyEngine::new(policies, &fixture_world()).expect("broker policy");
+    let engine = PolicyEngine::new(policies, &fixture_world()?).expect("broker policy");
     for action in [LOCATE, READ] {
-        let allowed = canvas_request(action);
+        let allowed = canvas_request(action)?;
         assert!(engine.authorize(allowed.clone()).allowed);
         let variants: &[fn(&mut PolicyRequest)] = &[
             |request| request.principal = "other-user".parse().expect("other principal"),
@@ -308,14 +299,15 @@ fn canvas_capabilities_require_the_scoped_principal_agent_transport_and_attested
         .collect::<Vec<_>>()
         .join("\n\n");
     let engine =
-        PolicyEngine::new(&read_without_lookup_grant, &fixture_world()).expect("read-only policy");
-    assert!(engine.authorize(canvas_request(READ)).allowed);
-    assert!(!engine.authorize(canvas_request(LOCATE)).allowed);
+        PolicyEngine::new(&read_without_lookup_grant, &fixture_world()?).expect("read-only policy");
+    assert!(engine.authorize(canvas_request(READ)?).allowed);
+    assert!(!engine.authorize(canvas_request(LOCATE)?).allowed);
+    Ok(())
 }
 
 #[test]
-fn canvas_content_policy_fences_host_path_method_query_and_closed_markdown_body() {
-    let engine = PolicyEngine::new(include_str!("fixtures/policies.cedar"), &fixture_world())
+fn canvas_content_policy_fences_host_path_method_query_and_closed_markdown_body() -> TestResult {
+    let engine = PolicyEngine::new(include_str!("fixtures/policies.cedar"), &fixture_world()?)
         .expect("policy");
     let body = r#"{"canvas_id":"F0FIXTURE","content_type":"markdown"}"#;
     let path = "/api/canvases.getContent";
@@ -353,7 +345,7 @@ fn canvas_content_policy_fences_host_path_method_query_and_closed_markdown_body(
         ),
     ] {
         let decision = engine.authorize_http(
-            canvas_request(READ),
+            canvas_request(READ)?,
             HttpRequestFacts {
                 method: method.into(),
                 host: host.into(),
@@ -369,14 +361,15 @@ fn canvas_content_policy_fences_host_path_method_query_and_closed_markdown_body(
             "{method} {host} {path}?{query} {body}: {decision:?}"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn message_commands_are_proposed_and_permitted_only_under_their_own_grant() {
-    let fixture = broker_fixture();
+fn message_commands_are_proposed_and_permitted_only_under_their_own_grant() -> TestResult {
+    let fixture = broker_fixture()?;
     let manifest = provider::manifest::<Chat>().expect("manifest");
     let policies = include_str!("fixtures/policies.cedar");
-    let engine = PolicyEngine::new(policies, &fixture_world()).expect("fixture policy");
+    let engine = PolicyEngine::new(policies, &fixture_world()?).expect("fixture policy");
     let secrets: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("fixtures/secret-map.yaml")).expect("secret map");
     let bound = secrets["secrets"]
@@ -438,7 +431,7 @@ fn message_commands_are_proposed_and_permitted_only_under_their_own_grant() {
                 effect: declared.effect,
                 risk: declared.risk,
             },
-            context: canvas_request(&action).context,
+            context: canvas_request(&action)?.context,
         };
         assert!(engine.authorize(request.clone()).allowed, "{action}");
         let variants: &[fn(&mut PolicyRequest)] = &[
@@ -461,7 +454,8 @@ fn message_commands_are_proposed_and_permitted_only_under_their_own_grant() {
             .collect::<Vec<_>>()
             .join("\n\n");
         assert_ne!(ungranted.len(), policies.len(), "{action} has a grant");
-        let ungranted = PolicyEngine::new(&ungranted, &fixture_world()).expect("policy");
+        let ungranted = PolicyEngine::new(&ungranted, &fixture_world()?).expect("policy");
         assert!(!ungranted.authorize(request).allowed, "{action}");
     }
+    Ok(())
 }

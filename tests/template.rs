@@ -1,34 +1,41 @@
+mod fixtures;
+
 use dekopon_capability::{ChatSlot, ChatSlotValues, HttpConstraints};
 use dekopon_http_host::{BufferedHttpClient, ErrorCode, HttpHostCeilings, Request};
+use fixtures::{TestResult, broker_fixture};
 use std::time::Duration;
 
-fn constraints(capability: &str) -> HttpConstraints {
-    let fixture: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(include_str!("fixtures/broker.yaml")).expect("broker fixture");
+fn constraints(capability: &str) -> serde_yaml_ng::Result<HttpConstraints> {
+    let fixture = broker_fixture()?;
     let id = format!("chat.{capability}");
     let http = fixture["capabilities"]["chat"]["capabilities"][&id]["constraints"]["http"].clone();
-    let mut constraints: HttpConstraints =
-        serde_yaml_ng::from_value(http).expect("fixture HTTP constraints");
+    let mut constraints: HttpConstraints = serde_yaml_ng::from_value(http)?;
     constraints.allowed_hosts = vec!["unresolvable.invalid".into()];
-    constraints
+    Ok(constraints)
 }
 
-fn bindings(capability: &str) -> Vec<serde_yaml_ng::Value> {
+fn bindings(capability: &str) -> TestResult<Vec<serde_yaml_ng::Value>> {
     let secrets: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(include_str!("fixtures/secret-map.yaml")).expect("secret map");
+        serde_yaml_ng::from_str(include_str!("fixtures/secret-map.yaml"))?;
     let id = format!("chat.{capability}");
-    secrets["secrets"]
+    let mut bindings = Vec::new();
+    for secret in secrets["secrets"]
         .as_sequence()
-        .expect("secrets")
-        .iter()
-        .flat_map(|secret| secret["bindings"].as_sequence().expect("bindings"))
-        .filter(|binding| {
-            binding["capabilities"]
+        .ok_or("expected secrets list")?
+    {
+        for binding in secret["bindings"]
+            .as_sequence()
+            .ok_or("expected bindings list")?
+        {
+            let ids = binding["capabilities"]
                 .as_sequence()
-                .is_some_and(|ids| ids.iter().any(|bound| bound == id.as_str()))
-        })
-        .cloned()
-        .collect()
+                .ok_or("expected capabilities list")?;
+            if ids.iter().any(|bound| bound == id.as_str()) {
+                bindings.push(binding.clone());
+            }
+        }
+    }
+    Ok(bindings)
 }
 
 fn slots(thread: bool) -> ChatSlotValues {
@@ -40,15 +47,15 @@ fn slots(thread: bool) -> ChatSlotValues {
     slots
 }
 
-async fn denied(thread: bool, method: &str, uri: &str) {
-    denied_by("slack.history.read", thread, method, uri).await;
+async fn denied(thread: bool, method: &str, uri: &str) -> TestResult {
+    denied_by("slack.history.read", thread, method, uri).await
 }
 
-async fn denied_by(capability: &str, thread: bool, method: &str, uri: &str) {
-    denied_under(constraints(capability), thread, method, uri).await;
+async fn denied_by(capability: &str, thread: bool, method: &str, uri: &str) -> TestResult {
+    denied_under(constraints(capability)?, thread, method, uri).await
 }
 
-async fn denied_under(grant: HttpConstraints, thread: bool, method: &str, uri: &str) {
+async fn denied_under(grant: HttpConstraints, thread: bool, method: &str, uri: &str) -> TestResult {
     let mut client = BufferedHttpClient::authorized(
         grant,
         HttpHostCeilings {
@@ -56,10 +63,9 @@ async fn denied_under(grant: HttpConstraints, thread: bool, method: &str, uri: &
             ..HttpHostCeilings::default()
         },
         Duration::from_secs(2),
-    )
-    .expect("valid constraint")
+    )?
     .with_chat_slots(slots(thread));
-    let error = client
+    let Err(error) = client
         .send(Request {
             method: method.into(),
             uri: format!("https://unresolvable.invalid{uri}"),
@@ -67,39 +73,43 @@ async fn denied_under(grant: HttpConstraints, thread: bool, method: &str, uri: &
             body: vec![],
         })
         .await
-        .expect_err("template denies before DNS");
+    else {
+        return Err("template must deny before DNS".into());
+    };
     assert!(matches!(error.code, ErrorCode::Denied));
     assert!(client.into_evidence().is_empty());
+    Ok(())
 }
 
 #[tokio::test]
-async fn missing_thread_and_foreign_channel_or_timestamp_deny_before_dns() {
-    denied(false, "GET", "/api/conversations.replies?limit=5").await;
+async fn missing_thread_and_foreign_channel_or_timestamp_deny_before_dns() -> TestResult {
+    denied(false, "GET", "/api/conversations.replies?limit=5").await?;
     denied(
         true,
         "GET",
         "/api/conversations.replies?limit=5&channel=Cforeign",
     )
-    .await;
+    .await?;
     denied(
         true,
         "GET",
         "/api/conversations.replies?limit=5&ts=1760000000.000002",
     )
-    .await;
-    denied(true, "GET", "/api/conversations.history?limit=5").await;
-    denied(true, "GET", "/api/conversations.replies?limit=5&cursor=abc").await;
+    .await?;
+    denied(true, "GET", "/api/conversations.history?limit=5").await?;
+    denied(true, "GET", "/api/conversations.replies?limit=5&cursor=abc").await?;
     denied(
         false,
         "GET",
         "/api/conversations.replies?limit=5&oldest=1760000000.000009",
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn a_three_request_grant_without_oldest_denies_the_later_read_by_its_query() {
-    let mut grant = constraints("slack.history.read");
+async fn a_three_request_grant_without_oldest_denies_the_later_read_by_its_query() -> TestResult {
+    let mut grant = constraints("slack.history.read")?;
     grant.max_requests = 3;
     grant.request_templates = serde_yaml_ng::from_str(
         "[{method: GET, path: /api/conversations.replies, query: {pinned: {channel: conversation.id, ts: conversation.thread}, allowed: [limit, cursor]}}]",
@@ -111,19 +121,21 @@ async fn a_three_request_grant_without_oldest_denies_the_later_read_by_its_query
         "GET",
         "/api/conversations.replies?limit=20&oldest=1760000000.000009",
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn auth_test_with_a_query_or_non_get_method_denies_before_dns() {
-    denied(true, "GET", "/api/auth.test?user=Uforeign").await;
-    denied(true, "GET", "/api/auth.revoke").await;
-    denied(true, "POST", "/api/auth.test").await;
+async fn auth_test_with_a_query_or_non_get_method_denies_before_dns() -> TestResult {
+    denied(true, "GET", "/api/auth.test?user=Uforeign").await?;
+    denied(true, "GET", "/api/auth.revoke").await?;
+    denied(true, "POST", "/api/auth.test").await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn discord_foreign_channel_denies_before_dns() {
-    let grant = constraints("discord.history.read");
+async fn discord_foreign_channel_denies_before_dns() -> TestResult {
+    let grant = constraints("discord.history.read")?;
     let mut slots = ChatSlotValues::default();
     slots.insert(ChatSlot::ConversationApiChannel, "channel-claimed".into());
     let mut client =
@@ -141,13 +153,15 @@ async fn discord_foreign_channel_denies_before_dns() {
         .expect_err("foreign channel must deny");
     assert!(matches!(err.code, ErrorCode::Denied));
     assert!(client.into_evidence().is_empty());
+    Ok(())
 }
 
 #[tokio::test]
-async fn discord_channel_uses_attested_full_uri() {
+async fn discord_channel_uses_attested_full_uri() -> TestResult {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     let channel = "channel-claimed";
+    let mut grant = constraints("discord.history.read")?;
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     let address = listener.local_addr().expect("address");
     let receiver = std::thread::spawn(move || {
@@ -159,7 +173,6 @@ async fn discord_channel_uses_attested_full_uri() {
             .expect("reply");
         String::from_utf8_lossy(&bytes[..n]).to_string()
     });
-    let mut grant = constraints("discord.history.read");
     grant.allowed_hosts = vec![address.to_string()];
     grant.allow_plaintext_loopback = true;
     let mut slots = ChatSlotValues::default();
@@ -187,16 +200,18 @@ async fn discord_channel_uses_attested_full_uri() {
         )),
         "{captured}"
     );
+    Ok(())
 }
 
 #[tokio::test]
-async fn attested_root_slots_only_send_their_own_replies_uri() {
+async fn attested_root_slots_only_send_their_own_replies_uri() -> TestResult {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     for (channel, root) in [
         ("DagentDm", "1760000000.000001"),
         ("CagentRoot", "1760000001.000002"),
     ] {
+        let mut grant = constraints("slack.history.read")?;
         let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
         let address = listener.local_addr().expect("fixture address");
         let receiver = std::thread::spawn(move || {
@@ -209,7 +224,6 @@ async fn attested_root_slots_only_send_their_own_replies_uri() {
                 .expect("reply");
             request
         });
-        let mut grant = constraints("slack.history.read");
         grant.allowed_hosts = vec![address.to_string()];
         grant.allow_plaintext_loopback = true;
         let mut claim = ChatSlotValues::default();
@@ -243,95 +257,72 @@ async fn attested_root_slots_only_send_their_own_replies_uri() {
         );
         assert!(!captured.contains("conversations.history"));
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn attested_slots_admit_only_a_query_free_auth_test() {
+async fn attested_slots_admit_only_a_query_free_auth_test() -> TestResult {
     for capability in ["slack.history.read", "slack.members.read"] {
-        admits_auth_test(capability).await;
+        let captured = slack_wire(
+            constraints(capability)?,
+            HttpHostCeilings {
+                max_requests: 34,
+                ..HttpHostCeilings::default()
+            },
+            true,
+            "/api/auth.test",
+        )
+        .await?;
+        assert!(
+            captured.starts_with("GET /api/auth.test HTTP/1.1\r\n"),
+            "{captured}"
+        );
     }
+    Ok(())
 }
 
-async fn admits_auth_test(capability: &str) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
-    let address = listener.local_addr().expect("fixture address");
-    let receiver = std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().expect("one request");
-        let mut bytes = [0; 2048];
-        let n = socket.read(&mut bytes).expect("request bytes");
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            .expect("reply");
-        String::from_utf8_lossy(&bytes[..n]).to_string()
-    });
-    let mut grant = constraints(capability);
-    grant.allowed_hosts = vec![address.to_string()];
-    grant.allow_plaintext_loopback = true;
-    let mut client = BufferedHttpClient::authorized(
-        grant,
-        HttpHostCeilings {
-            max_requests: 34,
-            ..HttpHostCeilings::default()
-        },
-        Duration::from_secs(3),
-    )
-    .expect("valid grant")
-    .with_chat_slots(slots(true));
-    let response = client
-        .send(Request {
-            method: "GET".into(),
-            uri: format!("http://{address}/api/auth.test"),
-            headers: vec![],
-            body: vec![],
-        })
-        .await
-        .expect("identity read");
-    assert_eq!(response.status, 200);
-    let captured = receiver.join().expect("receiver");
-    assert!(
-        captured.starts_with("GET /api/auth.test HTTP/1.1\r\n"),
-        "{captured}"
-    );
-}
+async fn slack_wire(
+    mut grant: HttpConstraints,
+    ceilings: HttpHostCeilings,
+    thread: bool,
+    uri: &str,
+) -> TestResult<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
-async fn threads_wire(thread: bool, uri: &str) -> String {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
-    let address = listener.local_addr().expect("fixture address");
-    let receiver = std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().expect("one request");
-        let mut bytes = [0; 2048];
-        let n = socket.read(&mut bytes).expect("request bytes");
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            .expect("reply");
-        String::from_utf8_lossy(&bytes[..n]).to_string()
-    });
-    let mut grant = constraints("slack.threads.read");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
     grant.allowed_hosts = vec![address.to_string()];
     grant.allow_plaintext_loopback = true;
-    let mut client =
-        BufferedHttpClient::authorized(grant, HttpHostCeilings::default(), Duration::from_secs(3))
-            .expect("valid grant")
-            .with_chat_slots(slots(thread));
-    let response = client
-        .send(Request {
-            method: "GET".into(),
-            uri: format!("http://{address}{uri}"),
-            headers: vec![],
-            body: vec![],
-        })
-        .await
-        .expect("claimed read");
-    assert_eq!(response.status, 200);
-    receiver.join().expect("receiver")
+    let mut client = BufferedHttpClient::authorized(grant, ceilings, Duration::from_secs(3))?
+        .with_chat_slots(slots(thread));
+    let receive = async {
+        let (mut socket, _) = listener.accept().await?;
+        let mut bytes = [0; 2048];
+        let n = socket.read(&mut bytes).await?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await?;
+        TestResult::Ok(String::from_utf8_lossy(&bytes[..n]).into_owned())
+    };
+    let send = async {
+        let response = client
+            .send(Request {
+                method: "GET".into(),
+                uri: format!("http://{address}{uri}"),
+                headers: vec![],
+                body: vec![],
+            })
+            .await?;
+        assert_eq!(response.status, 200);
+        TestResult::Ok(())
+    };
+    let (captured, ()) = tokio::try_join!(receive, send)?;
+    Ok(captured)
 }
 
 #[tokio::test]
-async fn threads_history_and_replies_take_the_channel_from_the_attested_slot() {
+async fn threads_history_and_replies_take_the_channel_from_the_attested_slot() -> TestResult {
     for (thread, uri, wire) in [
         (
             false,
@@ -360,16 +351,23 @@ async fn threads_history_and_replies_take_the_channel_from_the_attested_slot() {
         ),
         (true, "/api/auth.test", "/api/auth.test"),
     ] {
-        let captured = threads_wire(thread, uri).await;
+        let captured = slack_wire(
+            constraints("slack.threads.read")?,
+            HttpHostCeilings::default(),
+            thread,
+            uri,
+        )
+        .await?;
         assert!(
             captured.starts_with(&format!("GET {wire} HTTP/1.1\r\n")),
             "{captured}"
         );
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn threads_guest_channel_unlisted_keys_and_auth_test_queries_deny_before_dns() {
+async fn threads_guest_channel_unlisted_keys_and_auth_test_queries_deny_before_dns() -> TestResult {
     for uri in [
         "/api/conversations.history?limit=100&channel=Cforeign",
         "/api/conversations.replies?ts=1760000000.000002&limit=20&channel=Cforeign",
@@ -382,7 +380,7 @@ async fn threads_guest_channel_unlisted_keys_and_auth_test_queries_deny_before_d
         "/api/auth.test?channel=Cforeign",
         "/api/auth.test?user=Uforeign",
     ] {
-        denied_by("slack.threads.read", true, "GET", uri).await;
+        denied_by("slack.threads.read", true, "GET", uri).await?;
     }
     denied_by(
         "slack.threads.read",
@@ -390,30 +388,32 @@ async fn threads_guest_channel_unlisted_keys_and_auth_test_queries_deny_before_d
         "POST",
         "/api/conversations.history?limit=100",
     )
-    .await;
+    .await?;
     denied_by(
         "slack.history.read",
         true,
         "GET",
         "/api/conversations.history?limit=100",
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[test]
-fn slack_thread_read_budgets_cover_eleven_reads_and_the_identity_request() {
+fn slack_thread_read_budgets_cover_eleven_reads_and_the_identity_request() -> TestResult {
     for capability in ["slack.history.read", "slack.threads.read"] {
-        assert_eq!(constraints(capability).max_requests, 12, "{capability}");
-        let injections = bindings(capability)
+        assert_eq!(constraints(capability)?.max_requests, 12, "{capability}");
+        let injections = bindings(capability)?
             .iter()
             .map(|binding| binding["maxInjections"].as_u64().expect("maxInjections"))
             .collect::<Vec<_>>();
         assert_eq!(injections, [12, 12], "{capability}");
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn roster_requests_outside_the_template_deny_before_dns() {
+async fn roster_requests_outside_the_template_deny_before_dns() -> TestResult {
     for (method, uri) in [
         (
             "GET",
@@ -428,16 +428,16 @@ async fn roster_requests_outside_the_template_deny_before_dns() {
         ("GET", "/api/auth.test?user=U1"),
         ("POST", "/api/auth.test"),
     ] {
-        denied_by("slack.members.read", true, method, uri).await;
+        denied_by("slack.members.read", true, method, uri).await?;
     }
+    Ok(())
 }
 
 #[test]
-fn roster_budget_of_34_fits_the_template_grant_and_its_credentials() {
-    let fixture: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(include_str!("fixtures/broker.yaml")).expect("broker fixture");
+fn roster_budget_of_34_fits_the_template_grant_and_its_credentials() -> TestResult {
+    let fixture = broker_fixture()?;
     assert_eq!(fixture["hostLimits"]["maxHttpRequests"], 34);
-    let grant = constraints("slack.members.read");
+    let grant = constraints("slack.members.read")?;
     assert_eq!(grant.max_requests, 34);
     BufferedHttpClient::authorized(
         grant,
@@ -448,7 +448,7 @@ fn roster_budget_of_34_fits_the_template_grant_and_its_credentials() {
         Duration::from_secs(2),
     )
     .expect("34 requests fit a raised ceiling");
-    let bindings = bindings("slack.members.read");
+    let bindings = bindings("slack.members.read")?;
     assert_eq!(bindings.len(), 2);
     for binding in bindings {
         assert_eq!(binding["maxInjections"], 34);
@@ -460,20 +460,22 @@ fn roster_budget_of_34_fits_the_template_grant_and_its_credentials() {
                 .any(|path| path["match"] == "exact" && path["path"] == "/api/auth.test")
         );
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn canvas_lookup_cannot_redirect_the_attested_thread_or_page() {
+async fn canvas_lookup_cannot_redirect_the_attested_thread_or_page() -> TestResult {
     const LOOKUP: &str = "slack.canvas.locate";
     let path = "/api/conversations.replies?oldest=1760000000.000002&inclusive=true&limit=10";
-    denied_by(LOOKUP, false, "GET", path).await;
-    denied_by(LOOKUP, true, "POST", path).await;
+    denied_by(LOOKUP, false, "GET", path).await?;
+    denied_by(LOOKUP, true, "POST", path).await?;
     for extra in [
         "&channel=Cforeign",
         "&ts=1760000000.000002",
         "&cursor=another-page",
     ] {
-        denied_by(LOOKUP, true, "GET", &format!("{path}{extra}")).await;
+        denied_by(LOOKUP, true, "GET", &format!("{path}{extra}")).await?;
     }
-    denied_by(LOOKUP, true, "GET", "/api/conversations.history?limit=10").await;
+    denied_by(LOOKUP, true, "GET", "/api/conversations.history?limit=10").await?;
+    Ok(())
 }

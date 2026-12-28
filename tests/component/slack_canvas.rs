@@ -4,7 +4,7 @@ use dekopon_provider_sdk::{CommandRunOutcome, provider};
 use dekopon_provider_sdk_testkit::{ChildScript, Harness, HttpScript, Native};
 use serde_json::{Value, json};
 
-use super::{component, response};
+use super::{COMPONENT_REQUIRED, component_path, response};
 
 const TS: &str = "1760000000.000002";
 const FILE: &str = "F0SYNTH";
@@ -109,6 +109,7 @@ fn native_locate_matches_exact_canvas_on_exact_message_and_reads_only_one_page()
 #[test]
 fn component_lookup_and_read_produce_markdown_with_one_exact_post()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let fixture: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("../fixtures/broker.yaml"))?;
     let template = serde_yaml_ng::from_value(
@@ -116,7 +117,7 @@ fn component_lookup_and_read_produce_markdown_with_one_exact_post()
             ["requestTemplates"][0]
             .clone(),
     )?;
-    let lookup = Harness::<Chat>::get(component())
+    let lookup = Harness::<Chat>::get(&component)
         .template(template)
         .chat_slot(ChatSlot::ConversationId, "Cfixture")
         .chat_slot(ChatSlot::ConversationThread, "1760000000.000001")
@@ -141,7 +142,7 @@ fn component_lookup_and_read_produce_markdown_with_one_exact_post()
         stdout: lookup.stdout,
         ..Default::default()
     };
-    let read = Harness::<Chat>::get(component())
+    let read = Harness::<Chat>::get(&component)
         .child(transcript.clone())
         .http(HttpScript::new(
             "localhost",
@@ -178,6 +179,7 @@ fn component_lookup_and_read_produce_markdown_with_one_exact_post()
 #[test]
 fn component_never_posts_without_a_successful_exact_lookup()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let mut denied = child(json!({"Ok":"Canvas"}));
     denied.status = 1;
     denied.stderr = "untrusted child diagnostic".into();
@@ -208,7 +210,7 @@ fn component_never_posts_without_a_successful_exact_lookup()
         cases.push((ChildScript { script: SCRIPT.into(), stdout, ..Default::default() }, "invalid canvas response"));
     }
     for (script, code) in cases {
-        let output = Harness::<Chat>::get(component())
+        let output = Harness::<Chat>::get(&component)
             .child(script)
             .call(READ, input())?;
         assert_ne!(output.status, 0, "{code}");
