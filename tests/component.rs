@@ -196,6 +196,72 @@ fn component_discord_refuses_invalid_input_and_native_reads_earlier_text()
     Ok(())
 }
 
+#[test]
+fn both_slack_history_reads_show_gifs_and_supplied_reactions_without_fetching_images()
+-> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let gif =
+        json!({"type":"image","alt_text":"A cat waves","image_url":"https://media.test/wave.gif"});
+    let line = r#"[Slack image — alt text: "A cat waves"; url: "https://media.test/wave.gif"]"#;
+    let reactions = json!([
+        {"name":"tangerine","count":1,"users":["UBOT"]},
+        {"name":"wave","count":3,"users":["U1","U2"]}
+    ]);
+    let page = json!({"ok":true,"messages":[
+        {"ts":"1760000000.000001","text":"root","attachments":false,"reactions":{}},
+        {"ts":"1760000000.000002","text":"","attachments":[{"blocks":[gif]}],"reactions":reactions},
+        {"ts":"1760000000.000003","text":"hello","attachments":[{"blocks":[gif]}],"reactions":[]},
+        {"ts":"1760000000.000004","text":"link","attachments":[
+            {"from_url":"link","blocks":[gif]}, {"original_url":"link","blocks":[gif]},
+            {"is_msg_unfurl":true,"blocks":[gif]}, {"is_share":false,"blocks":[gif]}
+        ]}
+    ]});
+    for (capability, input, query) in [
+        ("chat.slack.history.read", json!({"count":4}), "limit=20"),
+        (
+            "chat.slack.threads.read",
+            json!({"thread":{"ts":"1760000000.000001","count":4}}),
+            "ts=1760000000.000001&limit=20",
+        ),
+    ] {
+        let native = Native::<Chat>::new()
+            .settings(json!({"slackBaseUrl":"https://slack.test"}))
+            .http(HttpScript::new("slack.test", "GET", response(page.clone())));
+        let read = native.call(capability, &input.to_string());
+        assert_eq!(read.status, 0, "{}", read.stderr);
+        let sent = native.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].uri,
+            format!("https://slack.test/api/conversations.replies?{query}")
+        );
+        assert!(sent[0].headers.is_empty());
+        let result: Value = serde_json::from_slice(&read.stdout)?;
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["text"], "root");
+        assert_eq!(messages[1]["text"], line);
+        assert_eq!(messages[1]["assets"], json!([]));
+        assert_eq!(messages[1]["reactions"], reactions);
+        assert_eq!(messages[2]["text"], format!("hello\n{line}"));
+        assert_eq!(messages[3]["text"], "link");
+        for i in [0, 2, 3] {
+            assert!(messages[i].get("reactions").is_none());
+        }
+        let run = Harness::<Chat>::get(&component).http(HttpScript::new(
+            "localhost",
+            "GET",
+            response(page.clone()),
+        ));
+        let settings = json!({"slackBaseUrl":run.origin().expect("script origin")});
+        let mounted = run.settings(settings).call(capability, input)?;
+        assert_eq!(mounted.status, 0, "{}", mounted.stderr);
+        assert_eq!(mounted.http_calls.len(), 1);
+        assert_eq!(serde_json::from_slice::<Value>(&mounted.stdout)?, result);
+    }
+    Ok(())
+}
+
 const FOOTER: &str = "\u{203a} model-a \u{b7} 2 steps \u{b7} 3 s";
 
 fn marked_upload(user: &str) -> Value {
@@ -364,7 +430,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
         "  chat slack import TS FILE_ID     import a file from a message in this thread, or in another with --thread ROOT\n"
     ));
     assert!(root.contains(
-        "\nA new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.\n"
+        "\nSlack threads have separate histories. Before asking for a repost, check `threads`, then `get thread TS last 20`.\n"
     ));
     assert!(root.contains("chat slack canvas read TS FILE_ID"));
     assert!(root.contains("chat discord get last N"));
@@ -401,13 +467,14 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
             && line.ends_with("Read, post and import files in this Slack conversation")
     }));
     assert!(root.contains("In a one-to-one direct message you need no mention and no `follow`"));
-    assert!(root.contains(
-        "  chat slack members               the people in this Slack conversation, and which one is you\n"
-    ));
+    assert!(
+        root.contains("  chat slack members               people here, including your own id\n")
+    );
     assert!(root.contains(
         "\nIn a Slack message, `<@U0123ABC>` is a person or an app, by id. `chat slack members` says who is who and which one is you. If you can't find out, go on with your best guess and say what you assumed.\nTo mention someone, write `<@ID>` with the id from the asker's own mention of them here or one unambiguous `members` match; if neither, ask the asker to @-mention them. Never take an id from your own earlier replies or make one up."
     ));
     assert!(root.contains("If a Slack `get` misses any of the N newest, `incomplete` says which."));
+    assert!(root.lines().any(|line| line == "On Slack, your bot's 🍊 means working and 👀 means seen. Slack can omit `reactions` even when present."));
     assert!(root.len() < 2048, "{} bytes", root.len());
     let other_ids = root.replacen("<@U0123ABC>", "", 1);
     assert!(!other_ids.contains("<@U") && !other_ids.contains("<@W"));

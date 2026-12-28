@@ -1,5 +1,6 @@
 mod message;
 mod slack_canvas;
+mod slack_details;
 mod slack_trailer;
 
 use clap::{Parser, Subcommand};
@@ -40,13 +41,14 @@ const CHAT_HELP: &str = "\
   chat slack get thread TS last N  the N newest messages (1-100) of thread TS here
   chat slack import TS FILE_ID     import a file from a message in this thread, or in another with --thread ROOT
   chat slack canvas read TS FILE_ID  thread canvas as Markdown
-  chat slack members               the people in this Slack conversation, and which one is you
+  chat slack members               people here, including your own id
   chat slack message post [TEXT]   TEXT or queued reply files
   chat slack message edit TS TEXT  replace the text of your message TS
   chat slack message delete TS     delete your message TS
   chat slack message permalink TS  link to message TS here
-A new Slack thread starts with nothing from the others. When someone refers to something you can't see, look with `threads`, then `get thread TS last 20`, before you ask them to send it again.
+Slack threads have separate histories. Before asking for a repost, check `threads`, then `get thread TS last 20`.
 If a Slack `get` misses any of the N newest, `incomplete` says which.
+On Slack, your bot's 🍊 means working and 👀 means seen. Slack can omit `reactions` even when present.
   chat discord get last N          newest messages here (1-100)
   chat discord message post [TEXT]  in this conversation
   chat whatsapp message post [TEXT] in this conversation
@@ -962,6 +964,8 @@ struct Message {
     time: String,
     text: String,
     assets: Vec<Asset>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reactions: Vec<slack_details::Reaction>,
 }
 
 #[derive(Serialize)]
@@ -1153,6 +1157,7 @@ fn read_discord(
                 author: bounded(&message.author.id, 256),
                 time: bounded(&message.timestamp, 64),
                 text: message_text(&discord_text(&message)),
+                reactions: Vec::new(),
                 assets: message
                     .attachments
                     .into_iter()
@@ -1555,7 +1560,7 @@ fn replies_page(
                 .map(|raw| {
                     let message: SlackMessage = serde_json::from_str(raw.get())
                         .map_err(|_| HistoryError::InvalidResponse)?;
-                    Ok((message, serde_json::from_str::<Recognition>(raw.get()).ok()))
+                    Ok((message, raw))
                 })
                 .collect::<Result<Vec<_>, HistoryError>>()
         })
@@ -1569,7 +1574,8 @@ fn replies_page(
         latest: None,
         marked: false,
     };
-    for (message, recognition) in page_messages.ok_or(HistoryError::InvalidResponse)? {
+    for (message, raw) in page_messages.ok_or(HistoryError::InvalidResponse)? {
+        let recognition = serde_json::from_str::<Recognition>(raw.get()).ok();
         let at = micros(&message.ts).ok_or(HistoryError::InvalidResponse)?;
         let latest = recognition
             .as_ref()
@@ -1599,15 +1605,17 @@ fn replies_page(
             .is_some_and(|upload| {
                 serde_json::from_str::<bool>(upload.get()).is_ok_and(|upload| upload)
             });
+        let (images, reactions) = slack_details::read(&raw);
         let footer_free = footer
             .filter(|_| upload)
             .and_then(|footer| footer_free_text(&message, &footer))
-            .map(|answer| (message.user.clone(), message_text(answer)));
+            .map(|answer| (message.user.clone(), slack_details::text(answer, &images)));
         let message = Message {
             id: bounded(&message.ts, 64),
             time: bounded(&message.ts, 64),
             author: bounded(&message.user, 256),
-            text: message_text(&message.text),
+            text: slack_details::text(&message.text, &images),
+            reactions,
             assets: message
                 .files
                 .into_iter()
@@ -3027,6 +3035,48 @@ mod tests {
     }
 
     #[test]
+    fn native_slack_images_follow_gateway_limits_after_card_and_footer_handling() {
+        let mut upload = reply(BOT, true, &format!("answer {FOOTER}"), marked());
+        upload["attachments"] = json!([null, {"blocks":false}, {"blocks":[
+            {"type":"section","alt_text":"ignore"},
+            {"type":"image","image_url":"not a URL","url_private":"https://private.test/file"},
+            {"type":"image","alt_text":"  a\n\"b\t  ","image_url":"http://media.test/"},
+            {"type":"image","alt_text":"\n","image_url":"https://MEDIA.test/a b"},
+            {"type":"image","alt_text":format!("x{}", "é".repeat(512)),
+             "image_url":format!("https://media.test/{}", "a".repeat(2030))}
+        ]}, {"blocks":[
+            {"type":"image","alt_text":"four"}, {"type":"image","alt_text":"five"}
+        ]}]);
+        upload["reactions"] = json!([null, {"count":"bad"},
+            {"name":"eyes","count":2,"users":["U1",false],"extra":"ignore"}]);
+        let card =
+            json!({"user":BOT,"blocks":[{"type":"plan"}],"attachments":upload["attachments"]});
+        let long = json!({"text":"x".repeat(4096),"attachments":[{"blocks":[{"type":"image","alt_text":"four"}]}]});
+        let (history, calls) = read_page(vec![card, upload, long], response(200, identity()));
+        assert_eq!(calls, [REPLIES, AUTH_TEST]);
+        let messages = history.expect("optional metadata").messages;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].text,
+            format!(
+                "answer\n[Slack image — alt text: \"a\\\"b\"]\n[Slack image — url: \"https://media.test/a%20b\"]\n[Slack image — alt text: \"x{}\"]\n[Slack image — alt text: \"four\"]",
+                "é".repeat(511)
+            )
+        );
+        assert_eq!(
+            serde_json::to_value(&messages[0]).unwrap()["reactions"],
+            json!([{"name":"eyes","count":2,"users":["U1"]}])
+        );
+        assert_eq!(
+            messages[1].text,
+            format!(
+                "{}\n[this read shows the first 4096 of 4129 characters; the chat has the rest]",
+                "x".repeat(4096)
+            )
+        );
+    }
+
+    #[test]
     fn native_slack_drops_only_the_bots_marked_footer_from_uploaded_replies() {
         let answered = format!("Synthetic answer. {FOOTER}");
         let twice = format!("Synthetic answer. {FOOTER} {FOOTER}");
@@ -3218,6 +3268,8 @@ mod tests {
         for (repeated, calls) in [
             (r#""blocks":[],"blocks":[]"#, vec![REPLIES_20]),
             (r#""upload":true,"upload":true"#, vec![REPLIES_20]),
+            (r#""attachments":[],"attachments":false"#, vec![REPLIES_20]),
+            (r#""reactions":[],"reactions":{}"#, vec![REPLIES_20]),
             (r#""blocks":[],"blocks":[]"#, vec![REPLIES_20, AUTH_TEST]),
         ] {
             let mut page = format!(
