@@ -6,7 +6,7 @@ use wasmtime::{
     component::{Component, Linker, Resource, ResourceType, Val},
 };
 
-use super::{assert_slack_trailer_projection, component};
+use super::{COMPONENT_REQUIRED, assert_slack_trailer_projection, component_path};
 
 struct Writer;
 
@@ -18,6 +18,7 @@ struct SlackScript {
 
 #[test]
 fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let fixture: Value =
         serde_json::from_str(include_str!("../fixtures/slack-trailers.json")).unwrap();
     let cases = fixture["cases"].as_array().unwrap();
@@ -46,6 +47,7 @@ fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
         stderr: String::new(),
     };
     let (exit, data) = run_mounted(
+        &component,
         script,
         "chat.slack.history.read",
         &json!({"count": cases.len()}),
@@ -53,12 +55,13 @@ fn mounted_slack_history_projects_the_shared_trailer_fixture() -> Result<()> {
     assert_eq!(exit, Ok(()));
     assert!(data.replies.is_empty());
     let result = serde_json::from_slice(&data.stdout).unwrap();
-    assert_slack_trailer_projection(&result, cases);
+    assert_slack_trailer_projection(&result, cases).expect("Slack trailer projection");
     Ok(())
 }
 
 #[test]
 fn mounted_slack_reads_leave_out_the_bots_own_progress_card() -> Result<()> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let reply = |uri: &str, body: Value| (uri.to_owned(), serde_json::to_vec(&body).unwrap());
     let message = |ts: &str, user: &str, text: &str, block: &str| json!({"ts":ts,"user":user,"text":text,"blocks":[{"type":block}]});
     let page = json!({"ok":true,"messages":[
@@ -99,7 +102,7 @@ fn mounted_slack_reads_leave_out_the_bots_own_progress_card() -> Result<()> {
             stdout: Vec::new(),
             stderr: String::new(),
         };
-        let (exit, data) = run_mounted(script, capability, &input)?;
+        let (exit, data) = run_mounted(&component, script, capability, &input)?;
         assert_eq!(exit, Ok(()), "{}", data.stderr);
         assert!(data.replies.is_empty());
         let result: Value = serde_json::from_slice(&data.stdout).unwrap();
@@ -118,6 +121,7 @@ fn mounted_slack_reads_leave_out_the_bots_own_progress_card() -> Result<()> {
 
 #[test]
 fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Result<()> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let reply = |uri: &str, body: Value| (uri.to_owned(), serde_json::to_vec(&body).unwrap());
     let script = SlackScript {
         replies: [
@@ -158,7 +162,7 @@ fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Res
         stdout: Vec::new(),
         stderr: String::new(),
     };
-    let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
+    let (exit, data) = run_mounted(&component, script, "chat.slack.members.read", &json!({}))?;
     assert_eq!(exit, Ok(()));
     assert!(data.replies.is_empty());
     let roster: Value = serde_json::from_slice(&data.stdout).unwrap();
@@ -175,6 +179,7 @@ fn mounted_slack_members_pages_to_the_end_then_profiles_only_listed_ids() -> Res
 
 #[test]
 fn mounted_slack_members_without_an_own_id_lists_the_people_and_says_why() -> Result<()> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let reply = |uri: &str, body: Value| (uri.to_owned(), serde_json::to_vec(&body).unwrap());
     let script = SlackScript {
         replies: [
@@ -195,7 +200,7 @@ fn mounted_slack_members_without_an_own_id_lists_the_people_and_says_why() -> Re
         stdout: Vec::new(),
         stderr: String::new(),
     };
-    let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
+    let (exit, data) = run_mounted(&component, script, "chat.slack.members.read", &json!({}))?;
     assert_eq!(exit, Ok(()));
     assert!(data.replies.is_empty());
     let roster: Value = serde_json::from_slice(&data.stdout).unwrap();
@@ -210,6 +215,7 @@ fn mounted_slack_members_without_an_own_id_lists_the_people_and_says_why() -> Re
 
 #[test]
 fn mounted_slack_members_with_a_continuing_cursor_fails_at_least_with_empty_stdout() -> Result<()> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let members = (0..32).map(|n| format!("U{n}")).collect::<Vec<_>>();
     let script = SlackScript {
         replies: [(
@@ -222,7 +228,7 @@ fn mounted_slack_members_with_a_continuing_cursor_fails_at_least_with_empty_stdo
         stdout: Vec::new(),
         stderr: String::new(),
     };
-    let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
+    let (exit, data) = run_mounted(&component, script, "chat.slack.members.read", &json!({}))?;
     assert_ne!(exit, Ok(()));
     assert!(data.stdout.is_empty());
     assert!(
@@ -236,6 +242,7 @@ fn mounted_slack_members_with_a_continuing_cursor_fails_at_least_with_empty_stdo
 
 #[test]
 fn mounted_slack_members_missing_scope_fails_with_empty_stdout() -> Result<()> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let script = SlackScript {
         replies: [(
             "https://slack.com/api/conversations.members?limit=200".to_owned(),
@@ -245,7 +252,7 @@ fn mounted_slack_members_missing_scope_fails_with_empty_stdout() -> Result<()> {
         stdout: Vec::new(),
         stderr: String::new(),
     };
-    let (exit, data) = run_mounted(script, "chat.slack.members.read", &json!({}))?;
+    let (exit, data) = run_mounted(&component, script, "chat.slack.members.read", &json!({}))?;
     assert_ne!(exit, Ok(()));
     assert!(data.stdout.is_empty());
     assert!(data.stderr.contains("lacks a scope"), "{}", data.stderr);
@@ -254,17 +261,18 @@ fn mounted_slack_members_missing_scope_fails_with_empty_stdout() -> Result<()> {
 }
 
 fn run_mounted(
+    component: &std::path::Path,
     script: SlackScript,
     capability: &str,
     input: &Value,
 ) -> Result<(std::result::Result<(), u8>, SlackScript)> {
     let engine = Engine::default();
-    let artifact = Component::from_file(&engine, component())?;
+    let artifact = Component::from_file(&engine, component)?;
     let mut linker = Linker::<SlackScript>::new(&engine);
     let mut http = linker.instance("dekopon:http/client@1.1.0")?;
     http.func_new("send", |mut store, _, args, result| {
         let [Val::Record(request)] = args else {
-            panic!("expected a single HTTP request");
+            return Err(wasmtime::Error::msg("expected a single HTTP request"));
         };
         let fields = request
             .iter()
@@ -274,7 +282,7 @@ fn run_mounted(
             .data_mut()
             .replies
             .pop_front()
-            .expect("unexpected HTTP call");
+            .ok_or_else(|| wasmtime::Error::msg("unexpected HTTP call"))?;
         assert!(matches!(fields["method"], Val::String(method) if method == "GET"));
         assert!(matches!(fields["uri"], Val::String(target) if target == &uri));
         assert!(matches!(fields["headers"], Val::List(headers) if headers.is_empty()));

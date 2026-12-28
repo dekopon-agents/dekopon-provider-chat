@@ -13,10 +13,10 @@ use dekopon_provider_sdk_testkit::{
 };
 use serde_json::{Value, json};
 
-fn component() -> std::path::PathBuf {
-    std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
-        .expect("DEKOPON_PROVIDER_COMPONENT must name the freshly built component")
-        .into()
+const COMPONENT_REQUIRED: &str = "DEKOPON_PROVIDER_COMPONENT must name the freshly built component";
+
+fn component_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("DEKOPON_PROVIDER_COMPONENT").map(Into::into)
 }
 
 fn response(body: Value) -> Response {
@@ -102,8 +102,9 @@ fn history_is_read_only_and_slack_import_is_local() {
 #[test]
 fn component_rejects_invalid_slack_count_and_native_reads_earlier_text()
 -> Result<(), Box<dyn std::error::Error>> {
-    conformance::<Chat>(component())?;
-    let scripted = Harness::<Chat>::get(component()).http(HttpScript::new("localhost", "GET", response(json!({
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    conformance::<Chat>(&component)?;
+    let scripted = Harness::<Chat>::get(&component).http(HttpScript::new("localhost", "GET", response(json!({
         "ok":true,"messages":[{"ts":"1760000000.000003","user":"Uraw","text":"earlier text"}],"has_more":false
     }))));
     let refused = scripted.call("chat.slack.history.read", json!({"count":0}))?;
@@ -161,8 +162,9 @@ fn invalid_counts_make_no_native_requests() {
 #[test]
 fn component_discord_refuses_invalid_input_and_native_reads_earlier_text()
 -> Result<(), Box<dyn std::error::Error>> {
-    conformance::<Chat>(component())?;
-    let scripted = Harness::<Chat>::get(component()).http(HttpScript::new(
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    conformance::<Chat>(&component)?;
+    let scripted = Harness::<Chat>::get(&component).http(HttpScript::new(
         "localhost",
         "GET",
         response(json!([])),
@@ -209,7 +211,7 @@ fn marked_upload(user: &str) -> Value {
     })
 }
 
-fn slack_read(page_and_identity: Value) -> (Value, Vec<String>) {
+fn slack_read(page_and_identity: Value) -> serde_json::Result<(Value, Vec<String>)> {
     let native = Native::<Chat>::new().http(HttpScript::new(
         "slack.com",
         "GET",
@@ -224,10 +226,10 @@ fn slack_read(page_and_identity: Value) -> (Value, Vec<String>) {
             .iter()
             .all(|h| !h.name.eq_ignore_ascii_case("authorization"))
     }));
-    (
-        serde_json::from_slice(&read.stdout).expect("history JSON"),
+    Ok((
+        serde_json::from_slice(&read.stdout)?,
         sent.into_iter().map(|request| request.uri).collect(),
-    )
+    ))
 }
 
 #[test]
@@ -235,7 +237,7 @@ fn native_chat_output_drops_the_bots_marked_footer_after_one_auth_test() {
     let (result, uris) = slack_read(json!({
         "ok":true,"user_id":"U_SYNTHETIC_BOT","url":"https://private.example/","team":"Private Team",
         "messages":[marked_upload("U_SYNTHETIC_BOT")]
-    }));
+    })).expect("history JSON");
     assert_eq!(
         uris,
         [
@@ -255,7 +257,8 @@ fn native_chat_output_drops_the_bots_marked_footer_after_one_auth_test() {
 fn native_chat_output_keeps_a_foreign_authors_marked_footer() {
     let (result, uris) = slack_read(json!({
         "ok":true,"user_id":"U_SYNTHETIC_BOT","messages":[marked_upload("U_SYNTHETIC_HUMAN")]
-    }));
+    }))
+    .expect("history JSON");
     assert_eq!(uris.len(), 2);
     assert_eq!(
         result["messages"][0]["text"],
@@ -297,21 +300,25 @@ fn native_slack_history_preserves_answers_and_attachments_across_trailer_version
             .all(|header| !header.name.eq_ignore_ascii_case("authorization"))
     }));
     let result: Value = serde_json::from_slice(&read.stdout).unwrap();
-    assert_slack_trailer_projection(&result, cases);
+    assert_slack_trailer_projection(&result, cases).expect("Slack trailer projection");
 }
 
-fn assert_slack_trailer_projection(result: &Value, cases: &[Value]) {
-    let projections = result["messages"].as_array().unwrap();
+fn assert_slack_trailer_projection(result: &Value, cases: &[Value]) -> Result<(), &'static str> {
+    let projections = result["messages"]
+        .as_array()
+        .ok_or("expected messages array")?;
     assert_eq!(projections.len(), cases.len());
     for case in cases {
         let message = &case["message"];
         let projection = projections
             .iter()
             .find(|reply| reply["id"] == message["ts"])
-            .unwrap();
+            .ok_or("missing message projection")?;
         assert_eq!(projection["text"], case["answer"], "{}", case["case"]);
         assert_eq!(projection["author"], message["user"], "{}", case["case"]);
-        let assets = projection["assets"].as_array().unwrap();
+        let assets = projection["assets"]
+            .as_array()
+            .ok_or("expected assets array")?;
         if let Some(files) = message["files"].as_array() {
             assert_eq!(assets.len(), files.len(), "{}", case["case"]);
             assert_eq!(assets[0]["id"], files[0]["id"]);
@@ -321,6 +328,7 @@ fn assert_slack_trailer_projection(result: &Value, cases: &[Value]) {
             assert!(assets.is_empty(), "{}", case["case"]);
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -532,6 +540,7 @@ fn import_with_a_thread_proposes_only_the_root_message_and_file() {
 #[test]
 fn component_validates_a_thread_import_without_any_request()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let valid = json!({"thread_ts":"1760000000.000100","message_ts":"1760000000.000200","file_id":"F0123ABCD"});
     let with = |key: &str, value: &str| {
         let mut input = valid.clone();
@@ -550,7 +559,7 @@ fn component_validates_a_thread_import_without_any_request()
         ),
     ] {
         let output =
-            Harness::<Chat>::get(component()).call("chat.slack.threads.import", input.clone())?;
+            Harness::<Chat>::get(&component).call("chat.slack.threads.import", input.clone())?;
         assert_eq!(output.status == 0, accepted, "{input}: {}", output.stderr);
         assert!(output.stdout.is_empty(), "{input}");
         assert!(output.http_calls.is_empty(), "{input}");
@@ -562,8 +571,9 @@ fn component_validates_a_thread_import_without_any_request()
 #[test]
 fn component_refuses_a_non_canonical_thread_before_any_request()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let call = |input: &Value| -> Result<_, Box<dyn std::error::Error>> {
-        let run = Harness::<Chat>::get(component()).http(HttpScript::new(
+        let run = Harness::<Chat>::get(&component).http(HttpScript::new(
             "localhost",
             "GET",
             response(json!({"ok":true,"messages":[]})),
@@ -694,8 +704,9 @@ fn native_slack_base_url_setting_replaces_only_the_slack_origin() {
 #[test]
 fn component_slack_members_over_budget_is_a_typed_failure_with_no_partial_roster()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let members = (0..33).map(|n| format!("U{n}")).collect::<Vec<_>>();
-    let run = Harness::<Chat>::get(component()).http(HttpScript::new(
+    let run = Harness::<Chat>::get(&component).http(HttpScript::new(
         "localhost",
         "GET",
         response(json!({"ok":true,"members":members})),
@@ -708,7 +719,7 @@ fn component_slack_members_over_budget_is_a_typed_failure_with_no_partial_roster
     assert!(read.stdout.is_empty());
     assert!(read.stderr.contains("33 members"), "{}", read.stderr);
     assert_eq!(read.http_calls.len(), 1);
-    let refused = Harness::<Chat>::get(component())
+    let refused = Harness::<Chat>::get(&component)
         .call("chat.slack.members.read", json!({"channel":"C1"}))?;
     assert_ne!(refused.status, 0);
     assert!(refused.http_calls.is_empty());
@@ -718,11 +729,12 @@ fn component_slack_members_over_budget_is_a_typed_failure_with_no_partial_roster
 #[test]
 fn component_slack_members_fails_the_whole_call_when_the_grant_refuses_auth_test()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let members = json!({"method":"GET","path":"/api/conversations.members",
         "query":{"allowed":["limit"]}});
     let own = json!({"method":"GET","path":"/api/auth.test"});
     let call = |grant: &[&Value]| -> Result<_, Box<dyn std::error::Error>> {
-        let mut run = Harness::<Chat>::get(component())
+        let mut run = Harness::<Chat>::get(&component)
             .settings(json!({"slackBaseUrl":"https://slack.test"}))
             .http_sequence(
                 "slack.test",
@@ -762,13 +774,14 @@ fn component_slack_members_fails_the_whole_call_when_the_grant_refuses_auth_test
 #[test]
 fn component_refused_second_read_fails_the_call_without_output()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let read = |more: bool| -> Result<_, Box<dyn std::error::Error>> {
         let template: RequestTemplate = serde_json::from_value(json!({
             "method":"GET","path":"/api/conversations.replies",
             "query":{"pinned":{"channel":"conversation.id","ts":"conversation.thread"},
                 "allowed":["limit","cursor"]}
         }))?;
-        let run = Harness::<Chat>::get(component())
+        let run = Harness::<Chat>::get(&component)
             .template(template)
             .chat_slot(ChatSlot::ConversationId, "Cclaim")
             .chat_slot(ChatSlot::ConversationThread, "1760000000.000001")

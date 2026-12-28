@@ -3,7 +3,7 @@ use dekopon_provider_sdk::{CommandRunOutcome, EffectKind, RiskLevel, provider};
 use dekopon_provider_sdk_testkit::{Harness, Native};
 use serde_json::{Value, json};
 
-use super::component;
+use super::{COMPONENT_REQUIRED, component_path};
 
 const TS: &str = "1700000000.000100";
 
@@ -182,8 +182,9 @@ fn native_message_commands_refuse_a_bad_timestamp_missing_or_blank_text_and_pipe
 
 #[test]
 fn message_capabilities_make_no_http_request_and_refuse_bad_input() {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     for (_, capability, input) in commands() {
-        let output = Harness::<Chat>::get(component())
+        let output = Harness::<Chat>::get(&component)
             .call(capability, input.clone())
             .expect("component call");
         assert_eq!(output.status, 0, "{capability}: {}", output.stderr);
@@ -212,7 +213,7 @@ fn message_capabilities_make_no_http_request_and_refuse_bad_input() {
         ("chat.slack.message.delete", json!({"ts": "1700000000.1"})),
         ("chat.slack.message.permalink", json!({})),
     ]) {
-        let output = Harness::<Chat>::get(component())
+        let output = Harness::<Chat>::get(&component)
             .call(capability, input.clone())
             .expect("component call");
         assert_ne!(output.status, 0, "{capability} {input}");
