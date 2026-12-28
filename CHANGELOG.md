@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
+- Propagate chat integration setup errors through the shared panic checks (#37)
+
+## [0.10.0] - 2026-12-27
+
+- feat: post updates in the current Discord or WhatsApp conversation (#36)
+
+## [0.9.0] - 2026-12-26
+
+- Follow the shared workflows at main (#30)
+- Build on Dekopon 0.133.0 and import `spawn/run@0.2.0` (#32)
+- Leave the bot's own progress cards out of Slack reads (#33)
+- `chat slack members` lists the agent first and marks it, and the help says what an id in a message is (#34)
+- `chat slack threads` says when it shows only the start of a thread's first message (#35)
+- Release from main, without a pull request (#31)
+
 ## [0.8.0] - 2026-12-25
 
 ### Added
