@@ -196,6 +196,134 @@ fn component_discord_refuses_invalid_input_and_native_reads_earlier_text()
     Ok(())
 }
 
+fn refusal(status: u16, error: &str, wait: Option<&str>) -> Response {
+    let mut reply = response(json!({"ok":false,"error":error,"detail":"private body"}));
+    reply.status = status;
+    if let Some(wait) = wait {
+        reply.headers.push(provider::Header {
+            name: "Retry-After".into(),
+            value: wait.as_bytes().to_vec(),
+        });
+    }
+    reply
+}
+
+#[test]
+fn native_reads_report_status_safe_codes_and_wait_without_retrying() {
+    let slack = (
+        "chat.slack.history.read",
+        json!({"count":1}),
+        "slack.com",
+        "/api/conversations.replies?limit=20",
+    );
+    let discord = (
+        "chat.discord.history.read",
+        json!({"count":1}),
+        "discord.com",
+        "/api/v10/channels/{conversation.apiChannel}/messages?limit=2",
+    );
+    let thread = (
+        "chat.slack.threads.read",
+        json!({"thread":{"ts":"1760000000.000100","count":1}}),
+        "slack.com",
+        "/api/conversations.replies?ts=1760000000.000100&limit=20",
+    );
+    let members = (
+        "chat.slack.members.read",
+        json!({}),
+        "slack.com",
+        "/api/conversations.members?limit=200",
+    );
+    let listing = (
+        "chat.slack.threads.read",
+        json!({}),
+        "slack.com",
+        "/api/conversations.history?limit=100",
+    );
+    let longest = "a".repeat(64);
+    #[rustfmt::skip]
+    let cases = [
+        (&thread, 200, "thread_not_found", None, 1, "no thread 1760000000.000100 in this conversation; chat slack threads lists them"),
+        (&slack, 200, "thread_not_found", None, 1, "Slack can't find this conversation or thread (thread_not_found)"),
+        (&listing, 200, "channel_not_found", None, 1, "Slack can't find this conversation or thread (channel_not_found)"),
+        (&slack, 404, "", None, 1, "Slack can't find this conversation or thread (404)"),
+        (&discord, 410, "", None, 1, "Discord can't find this conversation or thread (410)"),
+        (&slack, 503, "", None, 1, "Slack answered 503; try again later"),
+        (&discord, 503, "", None, 1, "Discord answered 503; try again later"),
+        (&slack, 400, "", None, 1, "Slack answered 400"),
+        (&discord, 400, "invalid_cursor", None, 1, "Discord answered 400"),
+        (&listing, 200, "invalid_cursor", None, 1, "Slack refused this read: invalid_cursor"),
+        (&slack, 200, "private sentence", None, 1, "Slack refused this read"),
+        (&slack, 200, "private\n", None, 1, "Slack refused this read"),
+        (&slack, 200, "bad-code", None, 1, "Slack refused this read"),
+        (&slack, 200, "code_2", None, 1, "Slack refused this read: code_2"),
+        (&slack, 200, "UPPER", None, 1, "Slack refused this read"),
+        (&slack, 200, &longest, None, 1, &format!("Slack refused this read: {longest}")),
+        (&slack, 200, &"a".repeat(65), None, 1, "Slack refused this read"),
+        (&slack, 200, "ratelimited", None, 75, "Slack rate limited this read; try again later"),
+        (&slack, 200, "ratelimited", Some("30"), 75, "Slack rate limited this read; try again after 30 seconds"),
+        (&thread, 429, "", Some("30"), 75, "Slack rate limited this read; try again after 30 seconds"),
+        (&members, 429, "", Some("30"), 75, "Slack rate limited the member list; try again after 30 seconds"),
+        (&discord, 429, "", Some("30"), 75, "Discord rate limited this read; try again after 30 seconds"),
+        (&discord, 429, "", Some("30.01"), 75, "Discord rate limited this read; try again after 31 seconds"),
+        (&discord, 429, "", Some("private"), 75, "Discord rate limited this read; try again later"),
+        (&slack, 401, "", None, 1, "Slack denied this read (401)"),
+        (&discord, 403, "", None, 1, "Discord denied this read (403)"),
+        (&slack, 200, "not_in_channel", None, 1, "Slack denied this read (not_in_channel)"),
+        (&members, 200, "missing_scope", None, 1, "Slack denied the member list (missing_scope)"),
+    ];
+    for (spec, status, code, wait, exit, expected) in cases {
+        let (capability, input, host, path) = spec;
+        let native =
+            Native::<Chat>::new().http(HttpScript::new(*host, "GET", refusal(status, code, wait)));
+        let read = native.call(capability, &input.to_string());
+        assert_eq!(read.status, exit, "{}", read.stderr);
+        assert_eq!(read.stderr, format!("{expected}\n"));
+        assert!(read.stdout.is_empty());
+        assert_eq!(
+            native.requests(),
+            [Request::new("GET", format!("https://{host}{path}")).unwrap()]
+        );
+    }
+}
+
+#[test]
+fn both_slack_reads_mark_only_content_left_out_of_the_answer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let page = json!({"ok":true,"messages":[
+        {"ts":"1760000000.000001","blocks":[{"type":"section"}]},
+        {"ts":"1760000000.000002","attachments":[{"text":"hidden"}]},
+        {"ts":"1760000000.000003","files":[{"id":"F1"}]},
+        {"ts":"1760000000.000004","blocks":[],"attachments":[]},
+        {"ts":"1760000000.000005","text":"partial","blocks":[{"type":"section"}]}
+    ]});
+    for (args, first) in [
+        (
+            "5",
+            "[no plain text: this message has content that isn't shown here; --blocks shows it]",
+        ),
+        ("5 --blocks", ""),
+    ] {
+        check_slack_reads(&component, &page, args, |_, result| {
+            let messages = &result["messages"];
+            assert_eq!(messages[0]["text"], first);
+            assert_eq!(
+                messages[1]["text"],
+                "[no plain text: this message has content that isn't shown here]"
+            );
+            assert_eq!(messages[2]["text"], "");
+            assert_eq!(
+                messages[2]["assets"],
+                json!([{"id":"F1","name":"","mime":"","size":null}])
+            );
+            assert_eq!(messages[3]["text"], "");
+            assert_eq!(messages[4]["text"], "partial");
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn both_slack_history_reads_show_gifs_and_supplied_reactions_without_fetching_images()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -436,7 +564,7 @@ fn native_chat_output_drops_the_bots_marked_footer_after_one_auth_test() {
         result,
         json!({"messages":[{"id":"1760000000.000002","author":"U_SYNTHETIC_BOT","time":"1760000000.000002",
             "text":"Synthetic answer.","assets":[{"id":"F_SYNTHETIC_IMAGE","name":"cat.png","mime":"image/png",
-            "size":42,"available":false}]}],"truncated":false})
+            "size":42}]}],"truncated":false})
     );
 }
 
@@ -510,7 +638,7 @@ fn assert_slack_trailer_projection(result: &Value, cases: &[Value]) -> Result<()
             assert_eq!(assets.len(), files.len(), "{}", case["case"]);
             assert_eq!(assets[0]["id"], files[0]["id"]);
             assert_eq!(assets[0]["name"], files[0]["name"]);
-            assert_eq!(assets[0]["available"], false);
+            assert!(assets[0].get("available").is_none());
         } else {
             assert!(assets.is_empty(), "{}", case["case"]);
         }
@@ -641,6 +769,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
             if capability.as_str() == "chat.slack.threads.import"
     ));
     let threads = help(&["slack", "threads", "--help"]);
+    assert!(threads.contains("Only the newest part of this conversation was checked. Older threads are missing, even ones with new replies."));
     assert!(threads.contains(
         "\nA first message that ends with `[first 280 of N characters]` is cut. `get thread` shows up to 4096 characters of it when COUNT is at least one more than the thread's `replies`."
     ));

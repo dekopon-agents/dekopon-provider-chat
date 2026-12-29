@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
-    Chat, ChatSettings, HistoryError, SLACK_TS_PATTERN, canonical_ts, history_http_error,
-    slack_failure, slack_file_id, slack_page, write_json,
+    Chat, ChatSettings, HistoryError, SLACK_TS_PATTERN, Service, canonical_ts, check_status,
+    history_http_error, retry_after, slack_failure, slack_file_id, slack_page, write_json,
 };
 
 const CANVAS_MIME: &str = "application/vnd.slack-docs";
@@ -208,7 +208,7 @@ fn locate(
     let reply: Replies =
         serde_json::from_slice(&response.body).map_err(|_| CanvasError::InvalidResponse)?;
     if !reply.ok {
-        return Err(slack_failure(reply.error.as_deref()).into());
+        return Err(slack_failure(reply.error, retry_after(&response)).into());
     }
     let file = reply
         .messages
@@ -250,24 +250,17 @@ fn read_markdown(
         .map_err(|_| CanvasError::InvalidResponse)?
         .with_header(header)
         .with_body(body.to_string().into_bytes());
-    let response = send(request).map_err(history_http_error)?;
-    match response.status {
-        200 => {}
-        401 | 403 => return Err(CanvasError::SlackPermission),
-        404 | 410 => return Err(CanvasError::SlackUnavailable),
-        429 => return Err(CanvasError::Throttled),
-        _ => return Err(CanvasError::SlackFailed),
+    let response = send(request).map_err(|e| history_http_error(Service::Slack, e))?;
+    check_status(Service::Slack, &response)?;
+    if response.status != 200 {
+        return Err(HistoryError::Answered(Service::Slack, response.status).into());
     }
     let reply: Content =
         serde_json::from_slice(&response.body).map_err(|_| CanvasError::InvalidResponse)?;
     if reply.ok {
         return reply.content.ok_or(CanvasError::InvalidResponse);
     }
-    Err(match reply.error.as_deref() {
-        Some("canvas_not_found" | "canvas_deleted") => CanvasError::SlackUnavailable,
-        Some("canvas_disabled_user_team") => CanvasError::SlackPermission,
-        error => slack_failure(error).into(),
-    })
+    Err(slack_failure(reply.error, retry_after(&response)).into())
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -276,28 +269,13 @@ pub enum CanvasError {
     LookupFailed,
     AttachmentMissing,
     UnsupportedAttachment,
-    SlackPermission,
-    SlackUnavailable,
-    SlackFailed,
-    Throttled,
-    TooLarge,
+    History(HistoryError),
     InvalidResponse,
 }
 
 impl From<HistoryError> for CanvasError {
     fn from(error: HistoryError) -> Self {
-        match error {
-            HistoryError::Permission => Self::SlackPermission,
-            HistoryError::Unavailable => Self::SlackUnavailable,
-            HistoryError::Throttled => Self::Throttled,
-            HistoryError::TooLarge => Self::TooLarge,
-            HistoryError::Transport | HistoryError::FailedPage => Self::SlackFailed,
-            HistoryError::InvalidCount
-            | HistoryError::InvalidThread
-            | HistoryError::MixedSelection
-            | HistoryError::InvalidResponse
-            | HistoryError::NarrowGrant => Self::InvalidResponse,
-        }
+        Self::History(error)
     }
 }
 
@@ -310,13 +288,19 @@ impl fmt::Display for CanvasError {
                 "canvas attachment was not found on that message in this thread"
             }
             Self::UnsupportedAttachment => "that attachment is not a native Slack canvas",
-            Self::SlackPermission => "Slack denied access to the thread or canvas",
-            Self::SlackUnavailable => {
-                "Slack could not find or allow access to the thread or canvas"
+            Self::History(HistoryError::TooLarge) => {
+                "Slack canvas response exceeded the byte limit"
             }
-            Self::SlackFailed => "Slack canvas request failed",
-            Self::Throttled => "Slack throttled the canvas request",
-            Self::TooLarge => "Slack canvas response exceeded the byte limit",
+            Self::History(error) => {
+                return error.describe(
+                    f,
+                    super::Read {
+                        action: "the canvas read",
+                        target: "the thread or canvas",
+                        response: "canvas",
+                    },
+                );
+            }
             Self::InvalidResponse => "invalid canvas response",
         })
     }
@@ -329,12 +313,45 @@ impl Failure for CanvasError {
             Self::LookupFailed => Code::new("canvas-lookup-failed"),
             Self::AttachmentMissing => Code::new("canvas-attachment-missing"),
             Self::UnsupportedAttachment => Code::new("unsupported-canvas-attachment"),
-            Self::SlackPermission => Code::new("permission-denied"),
-            Self::SlackUnavailable => Code::new("canvas-unavailable"),
-            Self::SlackFailed => Code::new("http-failed"),
-            Self::Throttled => Code::new("throttled"),
-            Self::TooLarge => Code::new("response-too-large"),
+            Self::History(HistoryError::Unavailable(_)) => Code::new("canvas-unavailable"),
+            Self::History(HistoryError::Answered(..) | HistoryError::Refused(_)) => {
+                Code::new("http-failed")
+            }
+            Self::History(error) => error.code(),
             Self::InvalidResponse => Code::new("invalid-response"),
+        }
+    }
+}
+
+#[test]
+fn native_canvas_transport_errors_survive_lookup_and_match_the_markdown_read() {
+    for &(code, message, exit) in super::tests::TRANSPORT_ERRORS {
+        let input = CanvasInput {
+            message_ts: "1760000000.000002".into(),
+            file_id: format!("F{}", "1".repeat(31)),
+        };
+        let mut fail = |_| {
+            Err(HttpError {
+                code,
+                message: "private".into(),
+            })
+        };
+        let result = locate(&input, &super::SLACK, &mut fail);
+        let bytes = serde_json::to_vec(&LocateReply { input, result }).unwrap();
+        assert!(bytes.len() < MAX_LOCATE_OUTPUT);
+        let reply: LocateReply = serde_json::from_slice(&bytes).unwrap();
+        let post = read_markdown(&reply.input.file_id, &super::SLACK, fail);
+        for error in [reply.result.err().unwrap(), post.unwrap_err()] {
+            assert!(
+                matches!(error, CanvasError::History(HistoryError::Transport(Service::Slack, cause)) if cause == code)
+            );
+            assert_eq!(error.code().status().get(), exit);
+            assert_eq!(
+                error.to_string(),
+                message
+                    .replace("SERVICE", "Slack")
+                    .replace("this read", "the canvas read")
+            );
         }
     }
 }

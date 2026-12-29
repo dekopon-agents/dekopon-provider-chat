@@ -93,7 +93,7 @@ fn native_locate_matches_exact_canvas_on_exact_message_and_reads_only_one_page()
         ),
         (
             json!({"ok":false,"error":"not_in_channel","detail":"private"}),
-            json!({"Err":"SlackPermission"}),
+            json!({"Err":{"History":{"Permission":{"Slack":"not_in_channel"}}}}),
         ),
     ] {
         let native =
@@ -180,6 +180,31 @@ fn component_lookup_and_read_produce_markdown_with_one_exact_post()
 fn component_never_posts_without_a_successful_exact_lookup()
 -> Result<(), Box<dyn std::error::Error>> {
     let component = component_path().expect(COMPONENT_REQUIRED);
+    let lookup = Harness::<Chat>::get(&component).http(HttpScript::new(
+        "localhost",
+        "GET",
+        super::refusal(429, "", Some("30")),
+    ));
+    let origin = lookup.origin().expect("fixture origin").to_owned();
+    let lookup = lookup
+        .settings(json!({"slackBaseUrl": origin}))
+        .call(LOOKUP, input())?;
+    assert_eq!(lookup.status, 0);
+    assert_eq!(lookup.http_calls.len(), 1);
+    let limited = Harness::<Chat>::get(&component)
+        .child(ChildScript {
+            script: SCRIPT.into(),
+            stdout: lookup.stdout,
+            ..Default::default()
+        })
+        .call(READ, input())?;
+    assert_eq!(limited.status, 75);
+    assert_eq!(
+        limited.stderr,
+        "Slack rate limited the canvas read; try again after 30 seconds\n"
+    );
+    assert!(limited.http_calls.is_empty());
+
     let mut denied = child(json!({"Ok":"Canvas"}));
     denied.status = 1;
     denied.stderr = "untrusted child diagnostic".into();
@@ -194,14 +219,15 @@ fn component_never_posts_without_a_successful_exact_lookup()
             "that attachment is not a native Slack canvas",
         ),
         (
-            child(json!({"Err":"SlackPermission"})),
-            "Slack denied access to the thread or canvas",
+            child(json!({"Err":{"History":{"Permission":{"Slack":"not_in_channel"}}}})),
+            "Slack denied the canvas read (not_in_channel)",
         ),
     ];
     let mut oversized = child(json!({"Ok":"Canvas"})).stdout;
     oversized.resize(1024 * 1024, b' ');
     for stdout in [
         b"{".to_vec(),
+        child(json!({"Err":{"History":{"Refused":"untrusted child diagnostic"}}})).stdout,
         oversized,
         json!({"input":{"message_ts":"1760000000.000001","file_id": FILE},"result":{"Ok":"Canvas"}}).to_string().into_bytes(),
         json!({"input":{"message_ts": TS,"file_id":"F0OTHER"},"result":{"Ok":"Canvas"}}).to_string().into_bytes(),
@@ -224,34 +250,58 @@ fn component_never_posts_without_a_successful_exact_lookup()
 
 #[test]
 fn native_canvas_post_separates_slack_refusals_without_echoing_response_bytes() {
-    for (body, code) in [
-        (
-            json!({"ok":false,"error":"missing_scope","detail":"private"}),
-            "Slack denied access to the thread or canvas",
-        ),
-        (
-            json!({"ok":false,"error":"canvas_not_found","detail":"private"}),
-            "Slack could not find or allow access to the thread or canvas",
-        ),
-        (
-            json!({"ok":false,"error":"private"}),
-            "Slack canvas request failed",
-        ),
-        (
-            json!({"ok":true,"content":{"private":"body"}}),
-            "invalid canvas response",
-        ),
-    ] {
-        let native = Native::<Chat>::new()
+    let longest = "a".repeat(64);
+    #[rustfmt::skip]
+    let cases = [
+        (403, "", None, 1, "Slack denied the canvas read (403)"),
+        (200, "missing_scope", None, 1, "Slack denied the canvas read (missing_scope)"),
+        (200, "canvas_disabled_user_team", None, 1, "Slack denied the canvas read (canvas_disabled_user_team)"),
+        (200, "canvas_not_found", None, 1, "Slack can't find the thread or canvas (canvas_not_found)"),
+        (404, "", None, 1, "Slack can't find the thread or canvas (404)"),
+        (503, "", None, 1, "Slack answered 503; try again later"),
+        (400, "", None, 1, "Slack answered 400"),
+        (200, "invalid_cursor", None, 1, "Slack refused the canvas read: invalid_cursor"),
+        (200, &longest, None, 1, &format!("Slack refused the canvas read: {longest}")),
+        (200, "private\nbody", None, 1, "Slack refused the canvas read"),
+        (429, "", Some("30"), 75, "Slack rate limited the canvas read; try again after 30 seconds"),
+        (200, "ratelimited", None, 75, "Slack rate limited the canvas read; try again later"),
+    ];
+    for (status, error, wait, exit, expected) in cases {
+        let reply = super::refusal(status, error, wait);
+        let lookup = Native::<Chat>::new().http(HttpScript::new("slack.com", "GET", reply.clone()));
+        let located = lookup.call(LOOKUP, &input().to_string());
+        assert_request(&lookup, "GET", GET);
+        assert_eq!(located.status, 0);
+        assert!(located.stdout.len() <= 512);
+        assert!(!String::from_utf8_lossy(&located.stdout).contains("private"));
+        let get = Native::<Chat>::new().child(ChildScript {
+            script: SCRIPT.into(),
+            stdout: located.stdout,
+            ..Default::default()
+        });
+        let post = Native::<Chat>::new()
             .child(child(json!({"Ok":"Canvas"})))
-            .http(HttpScript::new("slack.com", "POST", response(body)));
-        let output = native.call(READ, &input().to_string());
-        assert_ne!(output.status, 0, "{code}");
-        assert!(output.stderr.contains(code), "{}", output.stderr);
-        assert!(!output.stderr.contains("private"));
-        assert!(output.stdout.is_empty());
-        assert_request(&native, "POST", POST);
+            .http(HttpScript::new("slack.com", "POST", reply));
+        for native in [&get, &post] {
+            let output = native.call(READ, &input().to_string());
+            assert_eq!(output.status, exit);
+            assert_eq!(output.stderr, format!("{expected}\n"));
+            assert!(output.stdout.is_empty());
+        }
+        assert!(get.requests().is_empty());
+        assert_request(&post, "POST", POST);
     }
+    let post = Native::<Chat>::new()
+        .child(child(json!({"Ok":"Canvas"})))
+        .http(HttpScript::new(
+            "slack.com",
+            "POST",
+            response(json!({"ok":true,"content":{"private":"body"}})),
+        ));
+    let output = post.call(READ, &input().to_string());
+    assert_eq!(output.status, 1);
+    assert_eq!(output.stderr, "invalid canvas response\n");
+    assert_request(&post, "POST", POST);
 }
 
 fn assert_request(native: &Native<Chat>, method: &str, uri: &str) {

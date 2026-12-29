@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use url::Url;
 
+use super::NO_TEXT;
+
 const MAX_IMAGE_BLOCKS: usize = 4;
 const MAX_IMAGE_ALT_BYTES: usize = 1024;
 const MAX_IMAGE_URL_BYTES: usize = 2048;
@@ -14,15 +16,26 @@ struct Details {
     reactions: Value,
 }
 
-pub(super) fn read(raw: &RawValue) -> (String, Vec<Reaction>) {
+#[derive(Default)]
+pub(super) struct Projection {
+    images: String,
+    has_attachments: bool,
+    pub(super) reactions: Vec<Reaction>,
+}
+
+pub(super) fn read(raw: &RawValue) -> Projection {
     // Repeated optional keys must not invalidate the message or interfere with card recognition.
     let Ok(details) = serde_json::from_str::<Details>(raw.get()) else {
-        return (String::new(), Vec::new());
+        return Projection::default();
     };
-    (
-        image_lines(&details.attachments),
-        reactions(&details.reactions),
-    )
+    Projection {
+        images: image_lines(&details.attachments),
+        has_attachments: details
+            .attachments
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        reactions: reactions(&details.reactions),
+    }
 }
 
 pub(super) fn blocks(raw: &RawValue) -> Result<Box<Value>, super::HistoryError> {
@@ -158,10 +171,21 @@ fn image_line(block: &Value) -> Option<String> {
     }
 }
 
-pub(super) fn text(typed: &str, images: &str) -> String {
-    match (typed, images) {
-        ("", _) => super::message_text(images),
-        (_, "") => super::message_text(typed),
-        _ => super::message_text(&format!("{typed}\n{images}")),
+impl Projection {
+    pub(super) fn text(&self, typed: &str, hidden_blocks: Option<&RawValue>) -> String {
+        match (typed, self.images.as_str()) {
+            ("", "")
+                if hidden_blocks.is_some_and(|blocks| {
+                    serde_json::from_str::<Vec<&RawValue>>(blocks.get())
+                        .is_ok_and(|items| !items.is_empty())
+                }) =>
+            {
+                format!("[{NO_TEXT}; --blocks shows it]")
+            }
+            ("", "") if self.has_attachments => format!("[{NO_TEXT}]"),
+            ("", images) => super::message_text(images),
+            (_, "") => super::message_text(typed),
+            (_, images) => super::message_text(&format!("{typed}\n{images}")),
+        }
     }
 }

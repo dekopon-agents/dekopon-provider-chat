@@ -63,6 +63,9 @@ Example, for a file in another thread:
   chat slack get thread 1760000000.000100 last 20
   chat slack import --thread 1760000000.000100 1760000000.000200 F0123ABCD";
 
+const THREADS_NOTE: &str = "Only the newest part of this conversation was checked. Older threads are missing, even ones with new replies.";
+const NO_TEXT: &str = "no plain text: this message has content that isn't shown here";
+
 const THREADS_HELP: &str = "\
 A first message that ends with `[first 280 of N characters]` is cut. `get thread` shows up to 4096 characters of it when COUNT is at least one more than the thread's `replies`. COUNT stops at 100, so in a longer thread it may be out of reach.
 Example, for a thread with 19 replies:
@@ -115,7 +118,7 @@ enum SlackAction {
         selection: SlackSelection,
     },
     /// List this conversation's threads, newest activity first
-    #[command(after_help = THREADS_HELP)]
+    #[command(after_help = format!("{THREADS_HELP}\nThe list covers up to three pages. A truncated list includes this note.\n{THREADS_NOTE}"))]
     Threads {
         /// Only threads with activity after this Slack timestamp
         #[arg(long, value_name = "TS")]
@@ -472,41 +475,181 @@ mod export {
     dekopon_provider_sdk::export!(super::Chat);
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+pub enum Service {
+    Slack,
+    Discord,
+}
+
+impl fmt::Display for Service {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Slack => "Slack",
+            Self::Discord => "Discord",
+        })
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub struct SlackCode(String);
+
+impl TryFrom<String> for SlackCode {
+    type Error = HistoryError;
+
+    fn try_from(code: String) -> Result<Self, Self::Error> {
+        if (1..=64).contains(&code.len())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            Ok(Self(code))
+        } else {
+            Err(HistoryError::Refused(None))
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub enum Reason {
+    Status(Service, u16),
+    Slack(SlackCode),
+}
+
+impl Reason {
+    fn service(&self) -> Service {
+        match self {
+            Self::Status(service, _) => *service,
+            Self::Slack(_) => Service::Slack,
+        }
+    }
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(_, status) => status.fmt(f),
+            Self::Slack(code) => f.write_str(&code.0),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "HttpErrorCode")]
+enum TransportCode {
+    InvalidMethod,
+    InvalidUri,
+    InvalidHeader,
+    RequestTooLarge,
+    Denied,
+    HostCallLimit,
+    Dns,
+    Connect,
+    Tls,
+    Timeout,
+    Protocol,
+    ResponseTooLarge,
+    Internal,
+}
+
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum HistoryError {
     InvalidCount,
     InvalidThread,
     MixedSelection,
-    Transport,
+    Transport(Service, #[serde(with = "TransportCode")] HttpErrorCode),
     TooLarge,
-    Permission,
-    Throttled,
-    Unavailable,
-    FailedPage,
+    Permission(Reason),
+    Throttled(Service, Option<u64>),
+    Unavailable(Reason),
+    MissingThread(u64),
+    Answered(Service, u16),
+    Refused(Option<SlackCode>),
     InvalidResponse,
     NarrowGrant,
 }
 
+struct Read {
+    action: &'static str,
+    target: &'static str,
+    response: &'static str,
+}
+
+const HISTORY_READ: Read = Read {
+    action: "this read",
+    target: "this conversation or thread",
+    response: "history",
+};
+
 impl fmt::Display for HistoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::NarrowGrant => {
-                return write!(
-                    f,
-                    "this thread is longer than one page and the broker grant does not let this read reach its newest messages; nothing was returned. Ask the operator to allow the query field `oldest` on GET /api/conversations.replies and to set maxRequests, and maxInjections on its credential, to at least {SLACK_REQUESTS}. Until then `last 50` still reads a thread of up to about 200 messages"
-                );
+        self.describe(f, HISTORY_READ)
+    }
+}
+
+impl HistoryError {
+    fn describe(&self, f: &mut fmt::Formatter<'_>, read: Read) -> fmt::Result {
+        let Read {
+            action,
+            target,
+            response,
+        } = read;
+        match self {
+            Self::NarrowGrant => write!(
+                f,
+                "this thread is longer than one page and the broker refused the next request; it wasn't sent and nothing was returned. Ask the operator to allow the query field `oldest` on GET /api/conversations.replies and to set maxRequests, and maxInjections on its credential, to at least {SLACK_REQUESTS}. Until then `last 50` still reads a thread of up to about 200 messages"
+            ),
+            Self::InvalidCount => f.write_str("N must be 1..100"),
+            Self::InvalidThread => {
+                f.write_str("TS must be a Slack timestamp like 1760000000.000100")
             }
-            Self::InvalidCount => "N must be 1..100",
-            Self::InvalidThread => "TS must be a Slack timestamp like 1760000000.000100",
-            Self::MixedSelection => "list threads with since, or read one thread, not both",
-            Self::Transport => "history request failed",
-            Self::TooLarge => "history response too large; ask for fewer messages",
-            Self::Permission => "history permission denied",
-            Self::Throttled => "history throttled",
-            Self::Unavailable => "history unavailable",
-            Self::FailedPage => "history page failed",
-            Self::InvalidResponse => "invalid history response",
-        })
+            Self::MixedSelection => {
+                f.write_str("list threads with since, or read one thread, not both")
+            }
+            Self::Transport(service, HttpErrorCode::Timeout) => {
+                write!(f, "{service} didn't answer in time")
+            }
+            Self::Transport(
+                _,
+                code @ (HttpErrorCode::Denied
+                | HttpErrorCode::HostCallLimit
+                | HttpErrorCode::InvalidMethod
+                | HttpErrorCode::InvalidUri
+                | HttpErrorCode::InvalidHeader
+                | HttpErrorCode::RequestTooLarge),
+            ) => write!(
+                f,
+                "the broker refused {action} ({code}); the request wasn't sent"
+            ),
+            Self::Transport(service, code) => write!(f, "couldn't reach {service} ({code})"),
+            Self::TooLarge => write!(f, "{response} response too large; ask for fewer messages"),
+            Self::Permission(reason) => {
+                write!(f, "{} denied {action} ({reason})", reason.service())
+            }
+            Self::Throttled(service, wait) => {
+                write!(f, "{service} rate limited {action}; try again ")?;
+                match wait {
+                    Some(1) => f.write_str("after 1 second"),
+                    Some(seconds) => write!(f, "after {seconds} seconds"),
+                    None => f.write_str("later"),
+                }
+            }
+            Self::Unavailable(reason) => {
+                write!(f, "{} can't find {target} ({reason})", reason.service())
+            }
+            Self::MissingThread(ts) => write!(
+                f,
+                "no thread {} in this conversation; chat slack threads lists them",
+                slack_ts(*ts)
+            ),
+            Self::Answered(service, status @ 500..=599) => {
+                write!(f, "{service} answered {status}; try again later")
+            }
+            Self::Answered(service, status) => write!(f, "{service} answered {status}"),
+            Self::Refused(Some(code)) => write!(f, "Slack refused {action}: {}", code.0),
+            Self::Refused(None) => write!(f, "Slack refused {action}"),
+            Self::InvalidResponse => write!(f, "invalid {response} response"),
+        }
     }
 }
 
@@ -514,12 +657,13 @@ impl Failure for HistoryError {
     fn code(&self) -> Code {
         match self {
             Self::InvalidCount | Self::InvalidThread | Self::MixedSelection => Code::INVALID_INPUT,
-            Self::Transport => Code::new("http-failed"),
+            Self::Transport(_, HttpErrorCode::Timeout) => Code::new("timeout").exiting(124),
+            Self::Transport(..) => Code::new("http-failed"),
             Self::TooLarge => Code::new("response-too-large"),
-            Self::Permission => Code::new("permission-denied"),
-            Self::Throttled => Code::new("throttled"),
-            Self::Unavailable => Code::new("history-unavailable"),
-            Self::FailedPage => Code::new("page-failed"),
+            Self::Permission(_) => Code::new("permission-denied"),
+            Self::Throttled(..) => Code::new("throttled").exiting(75),
+            Self::Unavailable(_) | Self::MissingThread(_) => Code::new("history-unavailable"),
+            Self::Answered(..) | Self::Refused(_) => Code::new("page-failed"),
             Self::InvalidResponse => Code::new("invalid-response"),
             Self::NarrowGrant => Code::new("grant-too-narrow"),
         }
@@ -672,7 +816,7 @@ impl Capability for SlackMembers {
 const ROSTER_REQUESTS: usize = 33;
 const MEMBER_PAGE: usize = 200;
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum RosterError {
     History(HistoryError),
     MissingScope,
@@ -682,8 +826,15 @@ pub enum RosterError {
 impl fmt::Display for RosterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::History(error) => error.fmt(f),
-            Self::MissingScope => f.write_str("the Slack app lacks a scope the roster needs"),
+            Self::History(error) => error.describe(
+                f,
+                Read {
+                    action: "the member list",
+                    target: "this conversation",
+                    response: "member list",
+                },
+            ),
+            Self::MissingScope => f.write_str("Slack denied the member list (missing_scope)"),
             Self::TooManyMembers { count, exact: true } => write!(
                 f,
                 "this conversation has {count} members, too many to list within {ROSTER_REQUESTS} requests"
@@ -779,19 +930,21 @@ struct SlackProfile {
     real_name: Option<String>,
 }
 
-fn roster_failure(error: Option<&str>) -> RosterError {
-    match error {
-        Some("missing_scope") => RosterError::MissingScope,
-        other => RosterError::History(slack_failure(other)),
+fn roster_failure(error: Option<String>, wait: Option<u64>) -> RosterError {
+    if error.as_deref() == Some("missing_scope") {
+        RosterError::MissingScope
+    } else {
+        RosterError::History(slack_failure(error, wait))
     }
 }
 
 fn roster_page<T: serde::de::DeserializeOwned>(
     uri: String,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<T, RosterError> {
+) -> Result<(T, Option<u64>), RosterError> {
     let response = slack_page(uri, send).map_err(RosterError::History)?;
     serde_json::from_slice(&response.body)
+        .map(|page| (page, retry_after(&response)))
         .map_err(|_| RosterError::History(HistoryError::InvalidResponse))
 }
 
@@ -805,18 +958,19 @@ fn slack_user_id(id: &str) -> bool {
     (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+const INVALID_ROSTER: RosterError = RosterError::History(HistoryError::InvalidResponse);
+
 fn own_id(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<String, RosterError> {
-    let invalid = RosterError::History(HistoryError::InvalidResponse);
-    let uri = base.join("/api/auth.test").map_err(|_| invalid)?;
-    let identity: AuthTest = roster_page(uri, send)?;
+    let uri = base.join("/api/auth.test").map_err(|_| INVALID_ROSTER)?;
+    let (identity, wait): (AuthTest, _) = roster_page(uri, send)?;
     if !identity.ok {
-        return Err(roster_failure(identity.error.as_deref()));
+        return Err(roster_failure(identity.error, wait));
     }
     if !slack_user_id(&identity.user_id) {
-        return Err(invalid);
+        return Err(INVALID_ROSTER);
     }
     Ok(identity.user_id)
 }
@@ -825,7 +979,6 @@ fn read_roster(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Roster, RosterError> {
-    let invalid = RosterError::History(HistoryError::InvalidResponse);
     let mut ids = Vec::<String>::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut cursor = None::<String>;
@@ -833,18 +986,18 @@ fn read_roster(
     loop {
         let mut uri = base
             .join(&format!("/api/conversations.members?limit={MEMBER_PAGE}"))
-            .map_err(|_| invalid)?;
+            .map_err(|_| INVALID_ROSTER)?;
         if let Some(ref cursor) = cursor {
             push_cursor(&mut uri, cursor).map_err(RosterError::History)?;
         }
-        let page: MembersPage = roster_page(uri, send)?;
+        let (page, wait): (MembersPage, _) = roster_page(uri, send)?;
         pages += 1;
         if !page.ok {
-            return Err(roster_failure(page.error.as_deref()));
+            return Err(roster_failure(page.error, wait));
         }
-        for id in page.members.ok_or(invalid)? {
+        for id in page.members.ok_or(INVALID_ROSTER)? {
             if !slack_user_id(&id) {
-                return Err(invalid);
+                return Err(INVALID_ROSTER);
             }
             if seen.insert(id.clone()) {
                 ids.push(id);
@@ -864,7 +1017,7 @@ fn read_roster(
             break;
         }
         if next.len() > 256 || !next.is_ascii() || next.bytes().any(|b| b.is_ascii_control()) {
-            return Err(invalid);
+            return Err(INVALID_ROSTER);
         }
         if pages + 1 + ids.len() > ROSTER_REQUESTS {
             return Err(RosterError::TooManyMembers {
@@ -891,12 +1044,12 @@ fn read_roster(
     for id in ids {
         let uri = base
             .join(&format!("/api/users.info?user={id}"))
-            .map_err(|_| invalid)?;
-        let info: UserInfo = roster_page(uri, send)?;
+            .map_err(|_| INVALID_ROSTER)?;
+        let (info, wait): (UserInfo, _) = roster_page(uri, send)?;
         if !info.ok {
-            return Err(roster_failure(info.error.as_deref()));
+            return Err(roster_failure(info.error, wait));
         }
-        let user = info.user.ok_or(invalid)?;
+        let user = info.user.ok_or(INVALID_ROSTER)?;
         let own = you.as_mut().filter(|you| you.id == id);
         if own.is_none() && (user.deleted || user.is_bot || id == "USLACKBOT") {
             continue;
@@ -1006,13 +1159,14 @@ struct Asset {
     name: String,
     mime: String,
     size: Option<u64>,
-    available: bool,
 }
 
 #[derive(Serialize)]
 struct Threads {
     threads: Vec<ThreadSummary>,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1162,14 +1316,8 @@ fn read_discord(
             uri.push_str(id);
         }
         let response = send(Request::new("GET", uri).map_err(|_| HistoryError::InvalidResponse)?)
-            .map_err(history_http_error)?;
-        match response.status {
-            200..=299 => (),
-            401 | 403 => return Err(HistoryError::Permission),
-            429 => return Err(HistoryError::Throttled),
-            404 | 410 => return Err(HistoryError::Unavailable),
-            _ => return Err(HistoryError::FailedPage),
-        }
+            .map_err(|e| history_http_error(Service::Discord, e))?;
+        check_status(Service::Discord, &response)?;
         let page: Vec<DiscordMessage> =
             serde_json::from_slice(&response.body).map_err(|_| HistoryError::InvalidResponse)?;
         if page.len() > limit {
@@ -1184,11 +1332,16 @@ fn read_discord(
             {
                 return Err(HistoryError::InvalidResponse);
             }
+            let text = discord_text(&message);
             messages.push(Message {
                 id: bounded(&message.id, 64),
                 author: bounded(&message.author.id, 256),
                 time: bounded(&message.timestamp, 64),
-                text: message_text(&discord_text(&message)),
+                text: if text.is_empty() && !message.embeds.is_empty() {
+                    format!("[{NO_TEXT}]")
+                } else {
+                    message_text(&text)
+                },
                 reactions: Vec::new(),
                 blocks: None,
                 assets: message
@@ -1200,7 +1353,6 @@ fn read_discord(
                         name: bounded(&asset.filename, 256),
                         mime: bounded(&asset.content_type, 128),
                         size: asset.size,
-                        available: false,
                     })
                     .collect(),
             });
@@ -1258,11 +1410,11 @@ fn without_discord_footer(content: &str) -> &str {
     }
 }
 
-fn history_http_error(error: HttpError) -> HistoryError {
+fn history_http_error(service: Service, error: HttpError) -> HistoryError {
     if error.code == HttpErrorCode::ResponseTooLarge {
         HistoryError::TooLarge
     } else {
-        HistoryError::Transport
+        HistoryError::Transport(service, error.code)
     }
 }
 
@@ -1340,25 +1492,64 @@ fn slack_page(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Response, HistoryError> {
     let request = Request::new("GET", uri).map_err(|_| HistoryError::InvalidResponse)?;
-    let response = send(request).map_err(history_http_error)?;
-    match response.status {
-        200..=299 => Ok(response),
-        401 | 403 => Err(HistoryError::Permission),
-        429 => Err(HistoryError::Throttled),
-        404 | 410 => Err(HistoryError::Unavailable),
-        _ => Err(HistoryError::FailedPage),
-    }
+    let response = send(request).map_err(|e| history_http_error(Service::Slack, e))?;
+    check_status(Service::Slack, &response)?;
+    Ok(response)
 }
 
-fn slack_failure(error: Option<&str>) -> HistoryError {
-    match error {
-        Some("ratelimited") => HistoryError::Throttled,
-        Some(
-            "missing_scope" | "not_authed" | "not_in_channel" | "access_denied" | "invalid_auth"
-            | "token_revoked" | "account_inactive",
-        ) => HistoryError::Permission,
-        Some("channel_not_found" | "thread_not_found") => HistoryError::Unavailable,
-        _ => HistoryError::FailedPage,
+fn retry_after(response: &Response) -> Option<u64> {
+    let header = response
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("retry-after"))?;
+    let value = std::str::from_utf8(&header.value).ok()?.trim();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, "0"));
+    if fraction.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_add(u64::from(fraction.bytes().any(|b| b != b'0')))
+}
+
+fn check_status(service: Service, response: &Response) -> Result<(), HistoryError> {
+    let status = response.status;
+    let reason = Reason::Status(service, status);
+    Err(match status {
+        200..=299 => return Ok(()),
+        401 | 403 => HistoryError::Permission(reason),
+        429 => HistoryError::Throttled(service, retry_after(response)),
+        404 | 410 => HistoryError::Unavailable(reason),
+        _ => HistoryError::Answered(service, status),
+    })
+}
+
+fn slack_failure(error: Option<String>, wait: Option<u64>) -> HistoryError {
+    let code = match error.map(SlackCode::try_from) {
+        Some(Ok(code)) => code,
+        Some(Err(error)) => return error,
+        None => return HistoryError::Refused(None),
+    };
+    match code.0.as_str() {
+        "ratelimited" => HistoryError::Throttled(Service::Slack, wait),
+        "missing_scope"
+        | "not_authed"
+        | "not_in_channel"
+        | "access_denied"
+        | "invalid_auth"
+        | "token_revoked"
+        | "account_inactive"
+        | "canvas_disabled_user_team" => HistoryError::Permission(Reason::Slack(code)),
+        "channel_not_found" | "thread_not_found" | "canvas_not_found" | "canvas_deleted" => {
+            HistoryError::Unavailable(Reason::Slack(code))
+        }
+        _ => HistoryError::Refused(Some(code)),
     }
 }
 
@@ -1414,7 +1605,7 @@ fn list_slack_threads(
             })
             .transpose()?;
         if !page.ok {
-            return Err(slack_failure(page.error.as_deref()));
+            return Err(slack_failure(page.error, retry_after(&response)));
         }
         let roots = roots.ok_or(HistoryError::InvalidResponse)?;
         let length = roots.len();
@@ -1464,6 +1655,7 @@ fn list_slack_threads(
     }
     threads.sort_by(|(a, a_root, _), (b, b_root, _)| (b, b_root).cmp(&(a, a_root)));
     Ok(Threads {
+        note: truncated.then_some(THREADS_NOTE),
         threads: threads.into_iter().map(|(_, _, summary)| summary).collect(),
         truncated,
     })
@@ -1567,21 +1759,13 @@ fn replies_page(
     let uri = base
         .join(&format!("/api/conversations.replies?{query}"))
         .map_err(|_| HistoryError::InvalidResponse)?;
-    let mut refused = false;
-    let response = slack_page(uri, &mut |request| {
-        send(request).inspect_err(|error| {
-            refused = matches!(
-                error.code,
-                HttpErrorCode::Denied | HttpErrorCode::HostCallLimit
-            );
-        })
-    })
-    .map_err(|error| {
-        if refused && after.is_some() {
+    let response = slack_page(uri, send).map_err(|error| match error {
+        HistoryError::Transport(_, HttpErrorCode::Denied | HttpErrorCode::HostCallLimit)
+            if after.is_some() =>
+        {
             HistoryError::NarrowGrant
-        } else {
-            error
         }
+        other => other,
     })?;
     let page: Page =
         serde_json::from_slice(&response.body).map_err(|_| HistoryError::InvalidResponse)?;
@@ -1599,7 +1783,12 @@ fn replies_page(
         })
         .transpose()?;
     if !page.ok {
-        return Err(slack_failure(page.error.as_deref()));
+        if let (Some(ts), Some("thread_not_found")) = (thread, page.error.as_deref()) {
+            return Err(HistoryError::MissingThread(
+                micros(ts).ok_or(HistoryError::InvalidThread)?,
+            ));
+        }
+        return Err(slack_failure(page.error, retry_after(&response)));
     }
     let mut replies = Replies {
         messages: BTreeMap::new(),
@@ -1639,17 +1828,17 @@ fn replies_page(
             .is_some_and(|upload| {
                 serde_json::from_str::<bool>(upload.get()).is_ok_and(|upload| upload)
             });
-        let (images, reactions) = slack_details::read(&raw);
+        let details = slack_details::read(&raw);
         let footer_free = footer
             .filter(|_| upload)
             .and_then(|footer| footer_free_text(&message, &footer))
-            .map(|answer| (message.user.clone(), slack_details::text(answer, &images)));
+            .map(|answer| (message.user.clone(), details.text(answer, None)));
         let message = Message {
             id: bounded(&message.ts, 64),
             time: bounded(&message.ts, 64),
             author: bounded(&message.user, 256),
-            text: slack_details::text(&message.text, &images),
-            reactions,
+            text: details.text(&message.text, blocks.filter(|_| !input.blocks)),
+            reactions: details.reactions,
             blocks: blocks
                 .filter(|_| input.blocks)
                 .map(slack_details::blocks)
@@ -1663,7 +1852,6 @@ fn replies_page(
                     name: bounded(&file.name, 256),
                     mime: bounded(&file.mimetype, 128),
                     size: file.size,
-                    available: false,
                 })
                 .collect(),
         };
@@ -2505,7 +2693,13 @@ mod tests {
                 message: "no request template matched".into(),
             })
         });
-        assert!(matches!(first, Err(HistoryError::Transport)));
+        assert!(matches!(
+            first,
+            Err(HistoryError::Transport(
+                Service::Slack,
+                HttpErrorCode::Denied
+            ))
+        ));
     }
 
     #[test]
@@ -2641,7 +2835,11 @@ mod tests {
         );
         assert!(!result.truncated);
         let serialized = serde_json::to_value(&result).expect("output");
-        assert_eq!(serialized["messages"][2]["assets"][0]["available"], false);
+        assert!(
+            serialized["messages"][2]["assets"][0]
+                .get("available")
+                .is_none()
+        );
         assert!(serialized["messages"][2]["assets"][0]["size"].is_null());
     }
 
@@ -2653,44 +2851,30 @@ mod tests {
         .expect("empty");
         assert!(empty.messages.is_empty());
         assert!(!empty.truncated);
-        for (status, body, expected) in [
-            (403, json!({}), HistoryError::Permission),
-            (429, json!({}), HistoryError::Throttled),
-            (
-                200,
-                json!({"ok":false,"error":"not_in_channel"}),
-                HistoryError::Permission,
-            ),
-            (
-                200,
-                json!({"ok":false,"error":"ratelimited"}),
-                HistoryError::Throttled,
-            ),
-            (
-                200,
-                json!({"ok":false,"error":"thread_not_found"}),
-                HistoryError::Unavailable,
-            ),
-            (
-                200,
-                json!({"ok":false,"error":"invalid_auth"}),
-                HistoryError::Permission,
-            ),
-            (
-                200,
-                json!({"ok":false,"error":"token_revoked"}),
-                HistoryError::Permission,
-            ),
-            (
-                200,
-                json!({"ok":false,"error":"account_inactive"}),
-                HistoryError::Permission,
-            ),
+        for code in [
+            "missing_scope",
+            "not_authed",
+            "not_in_channel",
+            "access_denied",
+            "invalid_auth",
+            "token_revoked",
+            "account_inactive",
         ] {
-            assert!(
-                matches!(read_slack(1, None, &SLACK, &mut |_| response(status, body.clone())), Err(e) if e == expected)
+            let denied = read_slack(1, None, &SLACK, &mut |_| {
+                response(200, json!({"ok":false,"error":code}))
+            });
+            assert_eq!(
+                denied.err(),
+                Some(HistoryError::Permission(Reason::Slack(SlackCode(
+                    code.into()
+                ))))
             );
         }
+        let throttled = read_slack(1, None, &SLACK, &mut |_| response(429, json!({})));
+        assert_eq!(
+            throttled.err(),
+            Some(HistoryError::Throttled(Service::Slack, None))
+        );
         let mut calls = 0;
         let result = read_slack(2, None, &SLACK, &mut |_| {
             calls += 1;
@@ -2703,7 +2887,10 @@ mod tests {
                 response(500, json!({"error":"private server detail"}))
             }
         });
-        assert!(matches!(result, Err(HistoryError::FailedPage)));
+        assert!(matches!(
+            result,
+            Err(HistoryError::Answered(Service::Slack, 500))
+        ));
         assert_eq!(calls, 2);
     }
 
@@ -2753,7 +2940,7 @@ mod tests {
             assert!(
                 matches!(
                     read_slack(1, None, &SLACK, &mut |_| response(200, page.clone())),
-                    Err(HistoryError::Throttled)
+                    Err(HistoryError::Throttled(Service::Slack, None))
                 ),
                 "{page}"
             );
@@ -2872,7 +3059,7 @@ mod tests {
                 "author":{"id":"1"}, "content":"",
                 "embeds":[{"color":0xf28c28,"description":"card"}]
             })]),
-            [""]
+            ["[no plain text: this message has content that isn't shown here]"]
         );
     }
 
@@ -2911,12 +3098,18 @@ mod tests {
                     "author":{"id":"1","bot":true}, "content":"",
                     "embeds":[{"color":1,"description":"another card"},{"color":0xf28c28}]
                 }),
+                json!({"author":{"id":"1"}, "attachments":[{"id":"1","filename":"image.png"}]}),
                 json!({
                     "author":{"id":"1","bot":true}, "content":"see the link",
                     "embeds":[{"color":0xf28c28,"description":"preview"}]
                 }),
             ]),
-            ["", "", "see the link"]
+            [
+                "[no plain text: this message has content that isn't shown here]",
+                "[no plain text: this message has content that isn't shown here]",
+                "",
+                "see the link"
+            ]
         );
     }
 
@@ -2972,9 +3165,49 @@ mod tests {
         assert_eq!(result.messages[0].text, "message-101");
         assert_eq!(result.messages[99].author, "raw-user");
         let output = serde_json::to_value(&result).expect("output");
-        assert_eq!(output["messages"][99]["assets"][0]["available"], false);
+        assert!(
+            output["messages"][99]["assets"][0]
+                .get("available")
+                .is_none()
+        );
         assert!(output["messages"][99]["assets"][0]["size"].is_null());
         assert!(result.truncated);
+    }
+
+    #[rustfmt::skip]
+    pub(super) const TRANSPORT_ERRORS: &[(HttpErrorCode, &str, u8)] = &[
+        (HttpErrorCode::Timeout, "SERVICE didn't answer in time", 124),
+        (HttpErrorCode::Dns, "couldn't reach SERVICE (dns)", 1),
+        (HttpErrorCode::Connect, "couldn't reach SERVICE (connect)", 1),
+        (HttpErrorCode::Tls, "couldn't reach SERVICE (tls)", 1),
+        (HttpErrorCode::Protocol, "couldn't reach SERVICE (protocol)", 1),
+        (HttpErrorCode::Denied, "the broker refused this read (denied); the request wasn't sent", 1),
+        (HttpErrorCode::HostCallLimit, "the broker refused this read (host-call-limit); the request wasn't sent", 1),
+    ];
+
+    #[test]
+    fn native_transport_failures_name_the_service_and_keep_broker_details_private() {
+        for &(code, message, exit) in TRANSPORT_ERRORS {
+            let mut fail = |_| {
+                Err(HttpError {
+                    code,
+                    message: "private".into(),
+                })
+            };
+            for (service, result) in [
+                (Service::Slack, read_slack(1, None, &SLACK, &mut fail)),
+                (Service::Discord, read_discord(1, &DISCORD, &mut fail)),
+            ] {
+                let error = result.err().expect("failed read");
+                assert_eq!(error, HistoryError::Transport(service, code));
+                assert_eq!(error.code().status().get(), exit);
+                let name = match service {
+                    Service::Slack => "Slack",
+                    Service::Discord => "Discord",
+                };
+                assert_eq!(error.to_string(), message.replace("SERVICE", name));
+            }
+        }
     }
 
     #[test]
@@ -2983,10 +3216,16 @@ mod tests {
         assert!(empty.messages.is_empty());
         assert!(!empty.truncated);
         for (status, expected) in [
-            (403, HistoryError::Permission),
-            (429, HistoryError::Throttled),
-            (404, HistoryError::Unavailable),
-            (500, HistoryError::FailedPage),
+            (
+                403,
+                HistoryError::Permission(Reason::Status(Service::Discord, 403)),
+            ),
+            (429, HistoryError::Throttled(Service::Discord, None)),
+            (
+                404,
+                HistoryError::Unavailable(Reason::Status(Service::Discord, 404)),
+            ),
+            (500, HistoryError::Answered(Service::Discord, 500)),
         ] {
             assert!(
                 matches!(read_discord(1, &DISCORD, &mut |_| response(status, json!({}))), Err(e) if e == expected)
@@ -3033,7 +3272,10 @@ mod tests {
                 response(500, json!({}))
             }
         });
-        assert!(matches!(failed, Err(HistoryError::FailedPage)));
+        assert!(matches!(
+            failed,
+            Err(HistoryError::Answered(Service::Discord, 500))
+        ));
         assert_eq!(calls, 2);
     }
 
@@ -3280,7 +3522,7 @@ mod tests {
             output["messages"][0],
             json!({"id":"1760000000.000100","author":BOT,"time":"1760000000.000100",
                 "text":"Synthetic answer.","assets":[{"id":"F_SYNTHETIC_IMAGE","name":"cat.png",
-                "mime":"image/png","size":42,"available":false}]})
+                "mime":"image/png","size":42}]})
         );
         assert_eq!(
             output["messages"][1]["assets"],
@@ -3992,6 +4234,10 @@ mod tests {
         assert_eq!(calls.len(), THREAD_PAGES);
         assert!(listed.truncated);
         assert_eq!(listed.threads.len(), 3);
+        assert_eq!(
+            json!(listed)["note"],
+            "Only the newest part of this conversation was checked. Older threads are missing, even ones with new replies."
+        );
         let mut calls = 0;
         let complete = list_slack_threads(None, &SLACK, &mut |_| {
             calls += 1;
@@ -4004,22 +4250,27 @@ mod tests {
         })
         .expect("listing");
         assert!(!complete.truncated);
+        assert!(json!(complete).get("note").is_none());
         assert_eq!(calls, 3);
     }
 
     #[test]
     fn native_slack_threads_report_errors_and_malformed_pages() {
         for (status, body, expected) in [
-            (403, json!({}), HistoryError::Permission),
+            (
+                403,
+                json!({}),
+                HistoryError::Permission(Reason::Status(Service::Slack, 403)),
+            ),
             (
                 200,
                 json!({"ok":false,"error":"missing_scope"}),
-                HistoryError::Permission,
+                HistoryError::Permission(Reason::Slack(SlackCode("missing_scope".into()))),
             ),
             (
                 200,
                 json!({"ok":false,"error":"channel_not_found"}),
-                HistoryError::Unavailable,
+                HistoryError::Unavailable(Reason::Slack(SlackCode("channel_not_found".into()))),
             ),
             (200, json!({"ok":true}), HistoryError::InvalidResponse),
             (
@@ -4207,7 +4458,7 @@ mod tests {
             read_slack(1, Some("1760000000.000001"), &SLACK, &mut |_| {
                 response(200, json!({"ok":false,"error":"thread_not_found"}))
             }),
-            Err(HistoryError::Unavailable)
+            Err(HistoryError::MissingThread(1_760_000_000_000_001))
         ));
     }
 
@@ -4388,35 +4639,38 @@ mod tests {
         for (auth, reason) in [
             (
                 slack("missing_scope"),
-                "missing-scope: the Slack app lacks a scope the roster needs",
+                "missing-scope: Slack denied the member list (missing_scope)",
             ),
             (
                 slack("invalid_auth"),
-                "permission-denied: history permission denied",
+                "permission-denied: Slack denied the member list (invalid_auth)",
             ),
-            (slack("ratelimited"), "throttled: history throttled"),
             (
-                slack("secret_new_error"),
-                "page-failed: history page failed",
+                slack("ratelimited"),
+                "throttled: Slack rate limited the member list; try again later",
+            ),
+            (
+                slack("new_error"),
+                "page-failed: Slack refused the member list: new_error",
             ),
             (
                 response(429, json!({"secret":"x"})),
-                "throttled: history throttled",
+                "throttled: Slack rate limited the member list; try again later",
             ),
             (
                 Err(HttpError {
                     code: HttpErrorCode::Connect,
                     message: "secret".into(),
                 }),
-                "http-failed: history request failed",
+                "http-failed: couldn't reach Slack (connect)",
             ),
             (
                 response(200, json!({"ok":true})),
-                "invalid-response: invalid history response",
+                "invalid-response: invalid member list response",
             ),
             (
                 response(200, json!({"ok":true,"user_id":"<@secret>"})),
-                "invalid-response: invalid history response",
+                "invalid-response: invalid member list response",
             ),
         ] {
             let (calls, roster) = scripted_roster(
@@ -4479,12 +4733,17 @@ mod tests {
             (
                 200,
                 json!({"ok":false,"error":"not_in_channel"}),
-                RosterError::History(HistoryError::Permission),
+                RosterError::History(HistoryError::Permission(Reason::Slack(SlackCode(
+                    "not_in_channel".into(),
+                )))),
             ),
             (
                 403,
                 json!({}),
-                RosterError::History(HistoryError::Permission),
+                RosterError::History(HistoryError::Permission(Reason::Status(
+                    Service::Slack,
+                    403,
+                ))),
             ),
             (
                 200,
@@ -4500,6 +4759,7 @@ mod tests {
             let error = read_roster(&SLACK, &mut |_| response(status, body.clone())).err();
             assert_eq!(error, Some(expected), "{body}");
         }
+        assert_eq!(RosterError::MissingScope.code(), Code::new("missing-scope"));
         let error = read_roster(&SLACK, &mut |request| {
             if request.uri.contains("users.info") {
                 response(
