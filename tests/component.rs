@@ -365,6 +365,24 @@ fn both_slack_reads_preserve_nested_blocks_except_private_file_urls()
     })
 }
 
+#[test]
+fn both_slack_reads_filter_each_comma_separated_link() -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let private = "https://files.slack.com/files-pri/T1-F2/hidden-doc";
+    let links = format!("https://files.slack.com/,{private} {private},https://example.test/guide");
+    let page = json!({"ok":true,"messages":[{
+        "ts":"1760000000.000001","user":"UAPP","text":links,
+        "blocks":[{"type":"future","items":[{"text":links}]}]
+    }]});
+    check_slack_reads(&component, &page, "1 --blocks", |output, result| {
+        let expected = "https://files.slack.com/, ,https://example.test/guide";
+        let message = &result["messages"][0];
+        assert_eq!(message["text"], expected);
+        assert_eq!(message["blocks"][0]["items"][0]["text"], expected);
+        assert!(!output.contains("hidden-doc"));
+    })
+}
+
 const FOOTER: &str = "\u{203a} model-a \u{b7} 2 steps \u{b7} 3 s";
 
 fn marked_upload(user: &str) -> Value {

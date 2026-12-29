@@ -52,7 +52,7 @@ pub(super) fn remove_file_links(text: &mut String) {
     if !text.contains("/files-") {
         return;
     }
-    let delimiter = |c: char| c.is_whitespace() || "<>|\"".contains(c);
+    let delimiter = |c: char| c.is_whitespace() || "<>|\",".contains(c);
     let mut clean = String::new();
     for part in text.split_inclusive(delimiter) {
         let token = part.trim_end_matches(delimiter);
