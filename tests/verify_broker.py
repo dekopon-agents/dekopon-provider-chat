@@ -49,6 +49,7 @@ def fixture():
         shutil.copyfile(FIXTURE / name, path / name)
         os.chmod(path / name, 0o600)
     shutil.copyfile(COMPONENT, path / "chat-provider.wasm")
+    os.chmod(path / "chat-provider.wasm", 0o600)
     secret_map = path / "secret-map.yaml"
     secret_map.write_text(secret_map.read_text().replace("FIXTURE_DIR", str(path)))
     for name in SECRET_NAMES:
@@ -81,20 +82,27 @@ def main():
             own = text.index(f"      {capability}:\n")
             end = next((start for start in starts if start > own), len(text))
             text = text[:starts[0]] + text[own:end]
+            if only.endswith("-history"):
+                service = only.removesuffix("-history")
+                credentials = {f"{only}-agent"}
+                policy_prefixes = (f'@id("{only}-on-{service}")', f'@id("{only}-agent-secret")')
+            else:
+                credentials = {only, f"{only}-agent"}
+                policy_prefixes = (f'@id("{only}-',)
             config.write_text("".join(
                 line for line in text.splitlines(keepends=True)
-                if "- drn:secret:chat/" not in line or line.strip().rpartition("/")[2].removesuffix("-agent") == only
+                if "- drn:secret:chat/" not in line or line.strip().rpartition("/")[2] in credentials
             ).replace("        pick:\nprincipals:", "principals:"))
             secret_map = path / "secret-map.yaml"
             heading, *entries = secret_map.read_text().split("  - drn:")
             secret_map.write_text(heading + "".join(
                 f"  - drn:{entry}" for entry in entries
-                if entry.startswith(f" drn:secret:chat/{only}")
+                if entry.partition("\n")[0].rpartition("/")[2] in credentials
             ))
             policy = path / "policies.cedar"
             blocks = policy.read_text().strip().split("\n\n")
             policy.write_text("\n\n".join(
-                block for block in blocks if f'@id("{only}-' in block
+                block for block in blocks if block.startswith(policy_prefixes)
             ) + "\n")
             checked = command("check", config)
             assert checked.returncode == 0, (only, checked.stdout, checked.stderr)
