@@ -199,6 +199,7 @@ fn component_discord_refuses_invalid_input_and_native_reads_earlier_text()
 #[test]
 fn both_slack_history_reads_show_gifs_and_supplied_reactions_without_fetching_images()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let gif =
         json!({"type":"image","alt_text":"A cat waves","image_url":"https://media.test/wave.gif"});
     let line = r#"[Slack image — alt text: "A cat waves"; url: "https://media.test/wave.gif"]"#;
@@ -215,7 +216,7 @@ fn both_slack_history_reads_show_gifs_and_supplied_reactions_without_fetching_im
             {"is_msg_unfurl":true,"blocks":[gif]}, {"is_share":false,"blocks":[gif]}
         ]}
     ]});
-    check_slack_reads(&page, "4", |_, result| {
+    check_slack_reads(&component, &page, "4", |_, result| {
         let messages = result["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0]["text"], "root");
@@ -231,11 +232,11 @@ fn both_slack_history_reads_show_gifs_and_supplied_reactions_without_fetching_im
 }
 
 fn check_slack_reads(
+    component: &std::path::Path,
     page: &Value,
     count_and_flags: &str,
     check: impl Fn(&str, &Value),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let component = component_path().expect(COMPONENT_REQUIRED);
     let settings = json!({"slackBaseUrl":"https://slack.test"});
     for (command, capability, query) in [
         ("slack get last", "chat.slack.history.read", "limit=20"),
@@ -255,7 +256,7 @@ fn check_slack_reads(
             secret_use: None,
         } = provider::command::<Chat>(&argv, false)
         else {
-            panic!("expected a history read for {argv:?}");
+            return Err(format!("expected a history read for {argv:?}").into());
         };
         assert_eq!(proposed.as_str(), capability);
         let mut exchanges = vec![(
@@ -280,7 +281,7 @@ fn check_slack_reads(
             assert_eq!(request.method, "GET");
             assert!(request.headers.is_empty());
         }
-        let mounted = Harness::<Chat>::get(&component)
+        let mounted = Harness::<Chat>::get(component)
             .settings(settings.clone())
             .http_sequence("slack.test", exchanges)
             .call(capability, input)?;
@@ -297,6 +298,7 @@ fn check_slack_reads(
 #[test]
 fn both_slack_reads_count_saved_progress_cards_only_with_blocks()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let mut messages = vec![json!({"ts":"1760000000.000001","user":"U1","text":"question"})];
     for (i, (title, status)) in [
         ("Running", "in_progress"),
@@ -315,13 +317,13 @@ fn both_slack_reads_count_saved_progress_cards_only_with_blocks()
         );
     }
     let page = json!({"ok":true,"user_id":"UBOT","messages":messages});
-    check_slack_reads(&page, "3", |output, _| {
+    check_slack_reads(&component, &page, "3", |output, _| {
         assert_eq!(
             output,
             "{\"messages\":[{\"id\":\"1760000000.000001\",\"author\":\"U1\",\"time\":\"1760000000.000001\",\"text\":\"question\",\"assets\":[]}],\"truncated\":false}\n"
         );
     })?;
-    check_slack_reads(&page, "3 --blocks", |_, result| {
+    check_slack_reads(&component, &page, "3 --blocks", |_, result| {
         assert_eq!(result["truncated"], true);
         let shown = result["messages"].as_array().unwrap();
         assert_eq!(shown.len(), 3);
@@ -335,6 +337,7 @@ fn both_slack_reads_count_saved_progress_cards_only_with_blocks()
 #[test]
 fn both_slack_reads_preserve_nested_blocks_except_private_file_urls()
 -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
     let expected = json!([
         {"type":"section","accessory":{"type":"image","slack_file":{"id":"F1"},"alt_text":"graph"}},
         {"type":"future","items":[[{"id":"F2","url":"https://example.test/guide","extra":[true,null,42,"","See <|preview> and <https://example.test/guide>"]}]]}
@@ -353,7 +356,7 @@ fn both_slack_reads_preserve_nested_blocks_except_private_file_urls()
          "text":"source=https://files.slack.com/files-pri/T1-F2/hidden-fallback"},
         {"ts":"1760000000.000002","text":"plain"}
     ]});
-    check_slack_reads(&page, "3 --blocks", |output, result| {
+    check_slack_reads(&component, &page, "3 --blocks", |output, result| {
         assert!(!output.contains("hidden-"));
         assert_eq!(result["messages"][0]["text"], "source=");
         assert_eq!(result["messages"][0]["blocks"], expected);
