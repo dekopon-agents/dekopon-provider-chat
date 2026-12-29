@@ -206,7 +206,7 @@ fn mounted_slack_members_without_an_own_id_lists_the_people_and_says_why() -> Re
     let roster: Value = serde_json::from_slice(&data.stdout).unwrap();
     assert_eq!(
         roster,
-        json!({"youUnavailable":"throttled: history throttled","members":[
+        json!({"youUnavailable":"throttled: Slack rate limited the member list; try again later","members":[
             {"id":"U1","name":"one","realName":null,"displayName":null},
         ]})
     );
@@ -253,10 +253,12 @@ fn mounted_slack_members_missing_scope_fails_with_empty_stdout() -> Result<()> {
         stderr: String::new(),
     };
     let (exit, data) = run_mounted(&component, script, "chat.slack.members.read", &json!({}))?;
-    assert_ne!(exit, Ok(()));
+    assert_eq!(exit, Err(1));
     assert!(data.stdout.is_empty());
-    assert!(data.stderr.contains("lacks a scope"), "{}", data.stderr);
-    assert!(!data.stderr.contains("secret"));
+    assert_eq!(
+        data.stderr,
+        "Slack denied the member list (missing_scope)\n"
+    );
     Ok(())
 }
 
