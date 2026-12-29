@@ -2,10 +2,10 @@ mod fixtures;
 
 use dekopon_broker::{AttestorGrant, IdentityDirectory};
 use dekopon_chat_provider::Chat;
-use dekopon_core::{AttestedSubject, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject};
+use dekopon_core::{AttestedSubject, PrincipalId, ProviderId, RiskLevel, SecretSinkKind, Subject};
 use dekopon_policy::{
     HttpRequestFacts, PolicyContext, PolicyConversation, PolicyEngine, PolicyRequest, PolicyTarget,
-    PolicyWorld, RequestBody,
+    PolicyWorld, RequestBody, SecretSelection,
 };
 use dekopon_provider_sdk::provider;
 use dekopon_provider_sdk::{CommandRunOutcome, EffectKind};
@@ -17,7 +17,6 @@ fn fixture_world() -> TestResult<PolicyWorld> {
         .capabilities
         .into_iter()
         .map(|capability| capability.id)
-        .chain(["chat.send".parse()?])
         .map(|capability| (capability, provider.clone()));
     let world = PolicyWorld::new(["test-user".parse()?, "other-user".parse()?], capabilities)?;
     let secrets = [
@@ -117,66 +116,108 @@ fn attested_mapped_subjects_pass_invocation_authority_gates() -> TestResult {
 }
 
 #[test]
-fn cedar_allows_only_the_matching_transport_and_read_action() -> TestResult {
+fn native_history_grants_require_matching_transport_and_deny_posts() -> TestResult {
     let fixture = broker_fixture()?;
-    let principal: PrincipalId = "test-user".parse().expect("principal");
-    let provider: ProviderId = "chat".parse().expect("provider");
-    let engine = PolicyEngine::new(include_str!("fixtures/policies.cedar"), &fixture_world()?)
-        .expect("broker policy");
-    for (action, transport) in [
-        ("chat.slack.history.read", "slack.test"),
-        ("chat.discord.history.read", "discord.test"),
+    let world = fixture_world()?;
+    let principal: PrincipalId = "test-user".parse()?;
+    let provider: ProviderId = "chat".parse()?;
+    for (service, sink, conversation) in [
+        (
+            "slack",
+            SecretSinkKind::HttpBearer,
+            PolicyConversation {
+                kind: "thread".into(),
+                container: Some("tfixture".into()),
+                id: "cfixture".into(),
+                thread: Some("1760000000.000001".into()),
+            },
+        ),
+        (
+            "discord",
+            SecretSinkKind::HttpBot,
+            PolicyConversation {
+                kind: "channel".into(),
+                container: Some("234567890123456789".into()),
+                id: "345678901234567890".into(),
+                thread: None,
+            },
+        ),
     ] {
-        for (current_transport, allowed) in [
-            (transport, true),
-            (
-                if transport == "slack.test" {
-                    "discord.test"
-                } else {
-                    "slack.test"
-                },
-                false,
-            ),
-            ("other", false),
-        ] {
-            let capability: CapabilityId = action.parse().expect("action");
-            let decision = engine.authorize(PolicyRequest {
+        let prefix = format!("{service}-history");
+        let read_id = format!(r#"@id("{prefix}-on-{service}")"#);
+        let secret_id = format!(r#"@id("{prefix}-agent-secret")"#);
+        let policy = include_str!("fixtures/policies.cedar")
+            .split("\n\n")
+            .filter(|block| block.starts_with(&read_id) || block.starts_with(&secret_id))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let engine = PolicyEngine::new(&policy, &world)?;
+        let argv = [service, "get", "last", "1"].map(str::to_owned);
+        let CommandRunOutcome::Proposed {
+            capability,
+            input,
+            secret_use: None,
+        } = provider::command::<Chat>(&argv, false)
+        else {
+            panic!("{argv:?} must propose a read without naming a secret");
+        };
+        assert_eq!(capability.as_str(), format!("chat.{service}.history.read"));
+        assert_eq!(input, serde_json::json!({"count":1}));
+        let read = PolicyTarget::Capability {
+            capability: capability.clone(),
+            provider: provider.clone(),
+            effect: EffectKind::ReadOnly,
+            risk: RiskLevel::Low,
+        };
+        let post = PolicyTarget::Capability {
+            capability: format!("chat.{service}.message.post").parse()?,
+            provider: provider.clone(),
+            effect: EffectKind::ExternalWrite,
+            risk: RiskLevel::Medium,
+        };
+        let authorize = |target, transport: &str| {
+            engine.authorize(PolicyRequest {
                 principal: principal.clone(),
-                target: PolicyTarget::Capability {
-                    capability,
-                    provider: provider.clone(),
-                    effect: EffectKind::ReadOnly,
-                    risk: RiskLevel::Low,
-                },
+                target,
                 context: PolicyContext {
                     via: Some("dekopon-gatewayd".into()),
                     agent: Some("fixture-agent".into()),
-                    transport: Some(current_transport.into()),
+                    transport: Some(transport.into()),
+                    conversation: Some(conversation.clone()),
                     ..Default::default()
                 },
-            });
+            })
+        };
+        let transport = format!("{service}.test");
+        for current in ["slack.test", "discord.test", "other"] {
+            let decision = authorize(read.clone(), current);
+            assert_eq!(
+                decision.allowed,
+                current == transport,
+                "{service} on {current}: {decision:?}"
+            );
+        }
+        assert!(!authorize(post, &transport).allowed, "{service} post");
+        for (selection, allowed) in [
+            (SecretSelection::Default, true),
+            (SecretSelection::Proposed, false),
+        ] {
+            let decision = authorize(
+                PolicyTarget::SecretUse {
+                    secret: format!("drn:secret:chat/{prefix}-agent").parse()?,
+                    capability: capability.clone(),
+                    provider: provider.clone(),
+                    sink,
+                    selection,
+                },
+                &transport,
+            );
             assert_eq!(
                 decision.allowed, allowed,
-                "{action} on {current_transport}: {decision:?}"
+                "{service} {selection:?}: {decision:?}"
             );
         }
     }
-    let posted = engine.authorize(PolicyRequest {
-        principal,
-        target: PolicyTarget::Capability {
-            capability: "chat.send".parse().expect("post"),
-            provider,
-            effect: EffectKind::ExternalWrite,
-            risk: RiskLevel::High,
-        },
-        context: PolicyContext {
-            via: Some("dekopon-gatewayd".into()),
-            agent: Some("fixture-agent".into()),
-            transport: Some("slack.test".into()),
-            ..Default::default()
-        },
-    });
-    assert!(!posted.allowed, "read grant cannot authorize a future post");
     assert_eq!(
         fixture["capabilities"]["chat"]["capabilities"]
             .as_mapping()
