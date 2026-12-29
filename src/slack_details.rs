@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use url::Url;
 
-use super::NO_TEXT;
+use super::{NO_TEXT, SlackHistoryInput};
 
 const MAX_IMAGE_BLOCKS: usize = 4;
 const MAX_IMAGE_ALT_BYTES: usize = 1024;
@@ -14,6 +14,25 @@ struct Details {
     attachments: Value,
     #[serde(default)]
     reactions: Value,
+}
+
+impl Details {
+    fn has_attachments(&self) -> bool {
+        self.attachments
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    }
+}
+
+fn has_blocks(blocks: Option<&RawValue>) -> bool {
+    blocks.is_some_and(|blocks| {
+        serde_json::from_str::<Vec<&RawValue>>(blocks.get()).is_ok_and(|items| !items.is_empty())
+    })
+}
+
+pub(super) fn hidden_in_preview(raw: &RawValue, blocks: Option<&RawValue>) -> bool {
+    has_blocks(blocks)
+        || serde_json::from_str::<Details>(raw.get()).is_ok_and(|details| details.has_attachments())
 }
 
 #[derive(Default)]
@@ -30,10 +49,7 @@ pub(super) fn read(raw: &RawValue) -> Projection {
     };
     Projection {
         images: image_lines(&details.attachments),
-        has_attachments: details
-            .attachments
-            .as_array()
-            .is_some_and(|items| !items.is_empty()),
+        has_attachments: details.has_attachments(),
         reactions: reactions(&details.reactions),
     }
 }
@@ -61,7 +77,7 @@ fn remove_private_urls(value: &mut Value) {
     }
 }
 
-pub(super) fn remove_file_links(text: &mut String) {
+fn remove_file_links(text: &mut String) {
     if !text.contains("/files-") {
         return;
     }
@@ -172,20 +188,29 @@ fn image_line(block: &Value) -> Option<String> {
 }
 
 impl Projection {
-    pub(super) fn text(&self, typed: &str, hidden_blocks: Option<&RawValue>) -> String {
-        match (typed, self.images.as_str()) {
-            ("", "")
-                if hidden_blocks.is_some_and(|blocks| {
-                    serde_json::from_str::<Vec<&RawValue>>(blocks.get())
-                        .is_ok_and(|items| !items.is_empty())
-                }) =>
-            {
-                format!("[{NO_TEXT}; --blocks shows it]")
-            }
-            ("", "") if self.has_attachments => format!("[{NO_TEXT}]"),
+    pub(super) fn text(
+        &self,
+        typed: &str,
+        blocks: Option<&RawValue>,
+        input: &SlackHistoryInput,
+    ) -> String {
+        let mut text = match (typed, self.images.as_str()) {
             ("", images) => super::message_text(images),
             (_, "") => super::message_text(typed),
             (_, images) => super::message_text(&format!("{typed}\n{images}")),
+        };
+        if input.blocks {
+            remove_file_links(&mut text);
         }
+        if !text.is_empty() {
+            return text;
+        }
+        if !input.blocks && has_blocks(blocks) {
+            return format!("[{NO_TEXT}; --blocks shows it]");
+        }
+        if self.has_attachments {
+            return format!("[{NO_TEXT}]");
+        }
+        text
     }
 }

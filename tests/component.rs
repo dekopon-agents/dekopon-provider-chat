@@ -482,7 +482,9 @@ fn both_slack_reads_preserve_nested_blocks_except_private_file_urls()
     let page = json!({"ok":true,"messages":[
         {"ts":"1760000000.000001","user":"UAPP","blocks":blocks,
          "text":"source=https://files.slack.com/files-pri/T1-F2/hidden-fallback"},
-        {"ts":"1760000000.000002","text":"plain"}
+        {"ts":"1760000000.000002","text":"plain"},
+        {"ts":"1760000000.000003","text":"https://files.slack.com/files-pri/T1-F2/hidden-doc",
+         "attachments":[{"text":"hidden-attachment"}]}
     ]});
     check_slack_reads(&component, &page, "3 --blocks", |output, result| {
         assert!(!output.contains("hidden-"));
@@ -490,6 +492,10 @@ fn both_slack_reads_preserve_nested_blocks_except_private_file_urls()
         assert_eq!(result["messages"][0]["blocks"], expected);
         assert_eq!(result["messages"][1]["text"], "plain");
         assert!(result["messages"][1].get("blocks").is_none());
+        assert_eq!(
+            result["messages"][2]["text"],
+            "[no plain text: this message has content that isn't shown here]"
+        );
     })
 }
 
@@ -954,6 +960,39 @@ fn component_refuses_a_non_canonical_thread_before_any_request()
         assert!(refused.http_request.is_none(), "{input}");
     }
     Ok(())
+}
+
+#[test]
+fn native_slack_threads_mark_hidden_blocks_and_attachments_in_empty_previews() {
+    let page = json!({"ok":true,"messages":[
+        {"ts":"1760000000.000006","reply_count":2,"latest_reply":"1760000000.000008",
+         "blocks":[{"type":"section"}]},
+        {"ts":"1760000000.000005","attachments":[{"text":"hidden"}]},
+        {"ts":"1760000000.000004","attachments":[{"blocks":[{"type":"image","alt_text":"image"}]}]},
+        {"ts":"1760000000.000003","text":"partial","blocks":[{"type":"section"}]},
+        {"ts":"1760000000.000002","blocks":[],"attachments":[]},
+        {"ts":"1760000000.000001","files":[{"id":"F1"}]}
+    ]});
+    let native = Native::<Chat>::new().http(HttpScript::new("slack.com", "GET", response(page)));
+    let listed = native.call("chat.slack.threads.read", "{}");
+    assert_eq!(listed.status, 0, "{}", listed.stderr);
+    assert_eq!(
+        native.requests(),
+        [Request::new(
+            "GET",
+            "https://slack.com/api/conversations.history?limit=100"
+        )
+        .unwrap()]
+    );
+    let result: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let previews: Vec<_> = result["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|thread| thread["text"].as_str().unwrap())
+        .collect();
+    let mark = "[no plain text: this message has content that isn't shown here]";
+    assert_eq!(previews, [mark, mark, mark, "partial", "", ""]);
 }
 
 #[test]

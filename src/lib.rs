@@ -1599,7 +1599,7 @@ fn list_slack_threads(
                     .map(|raw| {
                         let root: SlackRoot = serde_json::from_str(raw.get())
                             .map_err(|_| HistoryError::InvalidResponse)?;
-                        Ok((root, serde_json::from_str::<Recognition>(raw.get()).ok()))
+                        Ok((root, raw))
                     })
                     .collect::<Result<Vec<_>, HistoryError>>()
             })
@@ -1609,7 +1609,7 @@ fn list_slack_threads(
         }
         let roots = roots.ok_or(HistoryError::InvalidResponse)?;
         let length = roots.len();
-        for (root, recognition) in roots {
+        for (root, raw) in roots {
             let Some(started) = timestamp(&root.ts) else {
                 return Err(HistoryError::InvalidResponse);
             };
@@ -1629,9 +1629,21 @@ fn list_slack_threads(
             if since.is_some_and(|since| activity <= since) {
                 continue;
             }
-            if recognition.is_some_and(|recognition| is_own_card(&recognition, &bot, base, send)) {
+            let recognition = serde_json::from_str::<Recognition>(raw.get()).ok();
+            if recognition
+                .as_ref()
+                .is_some_and(|message| is_own_card(message, &bot, base, send))
+            {
                 continue;
             }
+            let blocks = recognition
+                .as_ref()
+                .and_then(|message| message.blocks.as_deref());
+            let text = if root.text.is_empty() && slack_details::hidden_in_preview(&raw, blocks) {
+                format!("[{NO_TEXT}]")
+            } else {
+                root_text(&root.text)
+            };
             seen.insert(started);
             threads.push((
                 activity,
@@ -1640,7 +1652,7 @@ fn list_slack_threads(
                     ts: bounded(&root.ts, 64),
                     replies: root.reply_count,
                     latest_reply: latest_reply.map(|latest| bounded(&latest, 64)),
-                    text: root_text(&root.text),
+                    text,
                 },
             ));
         }
@@ -1832,12 +1844,12 @@ fn replies_page(
         let footer_free = footer
             .filter(|_| upload)
             .and_then(|footer| footer_free_text(&message, &footer))
-            .map(|answer| (message.user.clone(), details.text(answer, None)));
+            .map(|answer| (message.user.clone(), details.text(answer, None, input)));
         let message = Message {
             id: bounded(&message.ts, 64),
             time: bounded(&message.ts, 64),
             author: bounded(&message.user, 256),
-            text: details.text(&message.text, blocks.filter(|_| !input.blocks)),
+            text: details.text(&message.text, blocks, input),
             reactions: details.reactions,
             blocks: blocks
                 .filter(|_| input.blocks)
@@ -2036,12 +2048,7 @@ fn read_slack(
             .into_values()
             .filter_map(|reply| match reply {
                 Reply::Card => None,
-                Reply::Shown { mut message, .. } => {
-                    if input.blocks {
-                        slack_details::remove_file_links(&mut message.text);
-                    }
-                    Some(message)
-                }
+                Reply::Shown { message, .. } => Some(message),
             })
             .collect(),
         truncated,
@@ -2679,6 +2686,7 @@ mod tests {
         );
         let message = HistoryError::NarrowGrant.to_string();
         for named in [
+            "the broker refused the next request; it wasn't sent",
             "`oldest`",
             "/api/conversations.replies",
             "maxRequests",
