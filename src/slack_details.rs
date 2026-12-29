@@ -25,6 +25,60 @@ pub(super) fn read(raw: &RawValue) -> (String, Vec<Reaction>) {
     )
 }
 
+pub(super) fn blocks(raw: &RawValue) -> Result<Box<Value>, super::HistoryError> {
+    let mut blocks =
+        serde_json::from_str(raw.get()).map_err(|_| super::HistoryError::InvalidResponse)?;
+    remove_private_urls(&mut blocks);
+    Ok(Box::new(blocks))
+}
+
+fn remove_private_urls(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(remove_private_urls),
+        Value::Object(fields) => {
+            fields.remove("url_private");
+            fields.remove("url_private_download");
+            if let Some(Value::Object(file)) = fields.get_mut("slack_file") {
+                file.remove("url");
+            }
+            fields.values_mut().for_each(remove_private_urls);
+        }
+        Value::String(text) => remove_file_links(text),
+        _ => {}
+    }
+}
+
+pub(super) fn remove_file_links(text: &mut String) {
+    if !text.contains("/files-") {
+        return;
+    }
+    let delimiter = |c: char| c.is_whitespace() || "<>|\"".contains(c);
+    let mut clean = String::new();
+    for part in text.split_inclusive(delimiter) {
+        let token = part.trim_end_matches(delimiter);
+        let lower = token.to_ascii_lowercase();
+        let private = ["https://files.slack", "http://files.slack"]
+            .into_iter()
+            .filter_map(|prefix| lower.find(prefix))
+            .find(|&start| {
+                Url::parse(&token[start..]).is_ok_and(|url| {
+                    matches!(
+                        url.host_str(),
+                        Some("files.slack.com" | "files.slack-gov.com")
+                    ) && (url.path().starts_with("/files-pri/")
+                        || url.path().starts_with("/files-tmb/"))
+                })
+            });
+        if let Some(start) = private {
+            clean.push_str(&part[..start]);
+            clean.push_str(&part[token.len()..]);
+        } else {
+            clean.push_str(part);
+        }
+    }
+    *text = clean;
+}
+
 #[derive(Serialize)]
 pub(super) struct Reaction {
     name: String,

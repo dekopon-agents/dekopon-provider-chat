@@ -36,9 +36,10 @@ const DISCORD_ANSWER_COLOR: u32 = 0xf28c28;
 const SLACK_TS_PATTERN: &str = r"^[1-9][0-9]{9}\.[0-9]{6}$";
 
 const CHAT_HELP: &str = "\
-  chat slack get last N            newest messages in this thread (1-100)
+  chat slack get last N  this thread (1-100)
+  chat slack get thread TS last N  thread TS
+  --blocks shows your bot's own progress cards and counts them toward N
   chat slack threads [--since TS]  this Slack conversation's threads, newest activity first
-  chat slack get thread TS last N  the N newest messages (1-100) of thread TS here
   chat slack import TS FILE_ID     import a file from a message in this thread, or in another with --thread ROOT
   chat slack canvas read TS FILE_ID  thread canvas as Markdown
   chat slack members               people here, including your own id
@@ -103,7 +104,13 @@ enum Platform {
 #[derive(Subcommand)]
 enum SlackAction {
     /// Read recent messages of this thread or of another thread in this conversation
+    #[command(
+        after_help = "To count saved checklist steps, try chat slack get last 3 --blocks. For a large response, ask for fewer messages."
+    )]
     Get {
+        /// Show message blocks, include your bot's own progress cards and count them toward N
+        #[arg(long, global = true)]
+        blocks: bool,
         #[command(subcommand)]
         selection: SlackSelection,
     },
@@ -203,14 +210,17 @@ impl Provider for Chat {
             Platform::Slack {
                 action:
                     SlackAction::Get {
+                        blocks,
                         selection: SlackSelection::Last { count },
                     },
-            } => Ok(Proposal::to::<SlackHistory>(HistoryInput {
+            } => Ok(Proposal::to::<SlackHistory>(SlackHistoryInput {
                 count: proposed_count(count)?,
+                blocks,
             })),
             Platform::Slack {
                 action:
                     SlackAction::Get {
+                        blocks,
                         selection:
                             SlackSelection::Thread {
                                 ts,
@@ -226,7 +236,7 @@ impl Provider for Chat {
                 }
                 Ok(Proposal::to::<SlackThreads>(ThreadsInput {
                     since: None,
-                    thread: Some(ThreadRead { ts, count }),
+                    thread: Some(ThreadRead { ts, count, blocks }),
                 }))
             }
             Platform::Slack {
@@ -523,6 +533,21 @@ pub struct HistoryInput {
     count: u8,
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlackHistoryInput {
+    #[schemars(range(min = 1, max = 100))]
+    count: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blocks: bool,
+}
+
+impl SlackHistoryInput {
+    fn limit(&self) -> usize {
+        (usize::from(self.count) * 4).clamp(20, 200)
+    }
+}
+
 pub struct SlackHistory;
 
 impl Capability for SlackHistory {
@@ -531,7 +556,7 @@ impl Capability for SlackHistory {
     const DESCRIPTION: &'static str = "Read the newest N messages of the attested Slack thread in at most 12 requests; the output says so when that does not reach them";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
-    type Input = HistoryInput;
+    type Input = SlackHistoryInput;
     type Needs = (Settings<ChatSettings>, Http);
     type Error = HistoryError;
 
@@ -541,7 +566,7 @@ impl Capability for SlackHistory {
         out: &mut Stdout,
     ) -> Result<(), Self::Error> {
         let base = settings.into_inner().slack_base_url;
-        let result = read_slack(input.count, None, &base, &mut |request| http.send(request))?;
+        let result = read_slack(input, None, &base, &mut |request| http.send(request))?;
         write_json(&result, out)
     }
 }
@@ -574,6 +599,8 @@ pub struct ThreadRead {
     ts: String,
     #[schemars(range(min = 1, max = 100))]
     count: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blocks: bool,
 }
 
 pub struct SlackThreads;
@@ -602,8 +629,11 @@ impl Capability for SlackThreads {
             } => write_json(&list_slack_threads(since.as_deref(), &base, send)?, out),
             ThreadsInput {
                 since: None,
-                thread: Some(ThreadRead { ts, count }),
-            } => write_json(&read_slack(count, Some(&ts), &base, send)?, out),
+                thread: Some(ThreadRead { ts, count, blocks }),
+            } => write_json(
+                &read_slack(SlackHistoryInput { count, blocks }, Some(&ts), &base, send)?,
+                out,
+            ),
             ThreadsInput {
                 since: Some(_),
                 thread: Some(_),
@@ -966,6 +996,8 @@ struct Message {
     assets: Vec<Asset>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     reactions: Vec<slack_details::Reaction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocks: Option<Box<serde_json::Value>>,
 }
 
 #[derive(Serialize)]
@@ -1158,6 +1190,7 @@ fn read_discord(
                 time: bounded(&message.timestamp, 64),
                 text: message_text(&discord_text(&message)),
                 reactions: Vec::new(),
+                blocks: None,
                 assets: message
                     .attachments
                     .into_iter()
@@ -1436,8 +1469,7 @@ fn list_slack_threads(
     })
 }
 
-/// A card is never returned or counted, but it keeps its place: without it a page of cards would
-/// look empty and the reads around it would leave a gap.
+// Hidden cards keep their place so a page of them cannot leave a gap between reads.
 enum Reply {
     Card,
     Shown {
@@ -1517,12 +1549,13 @@ impl Stretch {
 
 fn replies_page(
     thread: Option<&str>,
-    limit: usize,
+    input: &SlackHistoryInput,
     after: Option<u64>,
     bot: &OnceCell<Option<String>>,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Replies, HistoryError> {
+    let limit = input.limit();
     let mut query = match thread {
         Some(thread) => format!("ts={thread}&limit={limit}"),
         None => format!("limit={limit}"),
@@ -1583,10 +1616,10 @@ fn replies_page(
             .and_then(|latest| serde_json::from_str::<String>(latest.get()).ok())
             .and_then(|latest| micros(&latest));
         replies.latest = replies.latest.max(latest);
-        let footer = recognition
+        let blocks = recognition
             .as_ref()
-            .and_then(|recognition| recognition.blocks.as_deref())
-            .and_then(marked_footer);
+            .and_then(|recognition| recognition.blocks.as_deref());
+        let footer = blocks.and_then(marked_footer);
         replies.marked |= footer.is_some();
         // Slack repeats the thread's root in a page that starts after it.
         if after.is_some_and(|after| at <= after) || replies.messages.contains_key(&at) {
@@ -1595,6 +1628,7 @@ fn replies_page(
         if recognition
             .as_ref()
             .is_some_and(|recognition| is_own_card(recognition, bot, base, send))
+            && !input.blocks
         {
             replies.messages.insert(at, Reply::Card);
             continue;
@@ -1616,6 +1650,10 @@ fn replies_page(
             author: bounded(&message.user, 256),
             text: slack_details::text(&message.text, &images),
             reactions,
+            blocks: blocks
+                .filter(|_| input.blocks)
+                .map(slack_details::blocks)
+                .transpose()?,
             assets: message
                 .files
                 .into_iter()
@@ -1690,11 +1728,12 @@ fn next_after(
 }
 
 fn read_slack(
-    count: u8,
+    input: SlackHistoryInput,
     thread: Option<&str>,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<History, HistoryError> {
+    let count = input.count;
     if thread.is_some_and(|thread| !canonical_ts(thread)) {
         return Err(HistoryError::InvalidThread);
     }
@@ -1702,10 +1741,9 @@ fn read_slack(
         return Err(HistoryError::InvalidCount);
     }
     let wanted = usize::from(count);
-    let limit = (wanted * 4).clamp(20, 200);
-    let aim = u64::try_from(wanted.midpoint(limit)).unwrap_or(u64::from(count));
+    let aim = u64::try_from(wanted.midpoint(input.limit())).unwrap_or(u64::from(count));
     let bot = OnceCell::new();
-    let first = replies_page(thread, limit, None, &bot, base, send)?;
+    let first = replies_page(thread, &input, None, &bot, base, send)?;
     let mut marked = first.marked;
     let mut latest = first.latest;
     let mut spacing = first.spacing().unwrap_or(0);
@@ -1730,7 +1768,7 @@ fn read_slack(
         } else {
             next_after(behind.through, tail.as_ref(), latest, spacing, aim, step)
         };
-        let page = replies_page(thread, limit, Some(after), &bot, base, send)?;
+        let page = replies_page(thread, &input, Some(after), &bot, base, send)?;
         marked |= page.marked;
         let newer = page.latest > latest;
         latest = latest.max(page.latest);
@@ -1810,7 +1848,12 @@ fn read_slack(
             .into_values()
             .filter_map(|reply| match reply {
                 Reply::Card => None,
-                Reply::Shown { message, .. } => Some(message),
+                Reply::Shown { mut message, .. } => {
+                    if input.blocks {
+                        slack_details::remove_file_links(&mut message.text);
+                    }
+                    Some(message)
+                }
             })
             .collect(),
         truncated,
@@ -1928,6 +1971,23 @@ fn is_footer_line(line: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn read_slack(
+        count: u8,
+        thread: Option<&str>,
+        base: &Base,
+        send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    ) -> Result<History, HistoryError> {
+        super::read_slack(
+            SlackHistoryInput {
+                count,
+                blocks: false,
+            },
+            thread,
+            base,
+            send,
+        )
+    }
 
     fn response(status: u16, body: serde_json::Value) -> Result<Response, HttpError> {
         Ok(Response {
