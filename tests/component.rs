@@ -216,27 +216,7 @@ fn both_slack_history_reads_show_gifs_and_supplied_reactions_without_fetching_im
             {"is_msg_unfurl":true,"blocks":[gif]}, {"is_share":false,"blocks":[gif]}
         ]}
     ]});
-    for (capability, input, query) in [
-        ("chat.slack.history.read", json!({"count":4}), "limit=20"),
-        (
-            "chat.slack.threads.read",
-            json!({"thread":{"ts":"1760000000.000001","count":4}}),
-            "ts=1760000000.000001&limit=20",
-        ),
-    ] {
-        let native = Native::<Chat>::new()
-            .settings(json!({"slackBaseUrl":"https://slack.test"}))
-            .http(HttpScript::new("slack.test", "GET", response(page.clone())));
-        let read = native.call(capability, &input.to_string());
-        assert_eq!(read.status, 0, "{}", read.stderr);
-        let sent = native.requests();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(
-            sent[0].uri,
-            format!("https://slack.test/api/conversations.replies?{query}")
-        );
-        assert!(sent[0].headers.is_empty());
-        let result: Value = serde_json::from_slice(&read.stdout)?;
+    check_slack_reads(&component, &page, "4", |_, result| {
         let messages = result["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0]["text"], "root");
@@ -248,18 +228,159 @@ fn both_slack_history_reads_show_gifs_and_supplied_reactions_without_fetching_im
         for i in [0, 2, 3] {
             assert!(messages[i].get("reactions").is_none());
         }
-        let run = Harness::<Chat>::get(&component).http(HttpScript::new(
-            "localhost",
-            "GET",
+    })
+}
+
+fn check_slack_reads(
+    component: &std::path::Path,
+    page: &Value,
+    count_and_flags: &str,
+    check: impl Fn(&str, &Value),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = json!({"slackBaseUrl":"https://slack.test"});
+    for (command, capability, query) in [
+        ("slack get last", "chat.slack.history.read", "limit=20"),
+        (
+            "slack get thread 1760000000.000001 last",
+            "chat.slack.threads.read",
+            "ts=1760000000.000001&limit=20",
+        ),
+    ] {
+        let argv = format!("{command} {count_and_flags}")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let CommandRunOutcome::Proposed {
+            capability: proposed,
+            input,
+            secret_use: None,
+        } = provider::command::<Chat>(&argv, false)
+        else {
+            return Err(format!("expected a history read for {argv:?}").into());
+        };
+        assert_eq!(proposed.as_str(), capability);
+        let mut exchanges = vec![(
+            Request::new("GET", format!("/api/conversations.replies?{query}"))?,
             response(page.clone()),
-        ));
-        let settings = json!({"slackBaseUrl":run.origin().expect("script origin")});
-        let mounted = run.settings(settings).call(capability, input)?;
+        )];
+        if let Some(bot) = page.get("user_id") {
+            exchanges.push((
+                Request::new("GET", "/api/auth.test")?,
+                response(json!({"ok":true,"user_id":bot})),
+            ));
+        }
+        let native = Native::<Chat>::new()
+            .settings(settings.clone())
+            .http(HttpScript::new("slack.test", "GET", response(page.clone())));
+        let read = native.call(capability, &input.to_string());
+        assert_eq!(read.status, 0, "{}", read.stderr);
+        let sent = native.requests();
+        assert_eq!(sent.len(), exchanges.len());
+        for (request, (expected, _)) in sent.iter().zip(&exchanges) {
+            assert_eq!(request.uri, format!("https://slack.test{}", expected.uri));
+            assert_eq!(request.method, "GET");
+            assert!(request.headers.is_empty());
+        }
+        let mounted = Harness::<Chat>::get(component)
+            .settings(settings.clone())
+            .http_sequence("slack.test", exchanges)
+            .call(capability, input)?;
         assert_eq!(mounted.status, 0, "{}", mounted.stderr);
-        assert_eq!(mounted.http_calls.len(), 1);
+        assert_eq!(mounted.http_calls.len(), sent.len());
+        let result = serde_json::from_slice(&read.stdout)?;
         assert_eq!(serde_json::from_slice::<Value>(&mounted.stdout)?, result);
+        check(std::str::from_utf8(&read.stdout)?, &result);
+        check(std::str::from_utf8(&mounted.stdout)?, &result);
     }
     Ok(())
+}
+
+#[test]
+fn both_slack_reads_count_saved_progress_cards_only_with_blocks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let mut messages = vec![json!({"ts":"1760000000.000001","user":"U1","text":"question"})];
+    for (i, (title, status)) in [
+        ("Running", "in_progress"),
+        ("Finished", "complete"),
+        ("Stopped", "error"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        messages.push(
+            json!({"ts":format!("1760000000.00000{}", i+2),"user":"UBOT","text":title,
+            "blocks":[{"type":"plan","title":title,"tasks":[
+                {"type":"task_card","task_id":"1","title":"Read","status":"complete"},
+                {"type":"task_card","task_id":"2","title":"Check","status":status}
+            ]},{"type":"divider"}]}),
+        );
+    }
+    let page = json!({"ok":true,"user_id":"UBOT","messages":messages});
+    check_slack_reads(&component, &page, "3", |output, _| {
+        assert_eq!(
+            output,
+            "{\"messages\":[{\"id\":\"1760000000.000001\",\"author\":\"U1\",\"time\":\"1760000000.000001\",\"text\":\"question\",\"assets\":[]}],\"truncated\":false}\n"
+        );
+    })?;
+    check_slack_reads(&component, &page, "3 --blocks", |_, result| {
+        assert_eq!(result["truncated"], true);
+        let shown = result["messages"].as_array().unwrap();
+        assert_eq!(shown.len(), 3);
+        for (actual, saved) in shown.iter().zip(&messages[1..]) {
+            assert_eq!(actual["id"], saved["ts"]);
+            assert_eq!(actual["blocks"], saved["blocks"]);
+        }
+    })
+}
+
+#[test]
+fn both_slack_reads_preserve_nested_blocks_except_private_file_urls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let expected = json!([
+        {"type":"section","accessory":{"type":"image","slack_file":{"id":"F1"},"alt_text":"graph"}},
+        {"type":"future","items":[[{"id":"F2","url":"https://example.test/guide","extra":[true,null,42,"","See <|preview> and <https://example.test/guide>"]}]]}
+    ]);
+    let mut blocks = expected.clone();
+    blocks[0]["accessory"]["slack_file"]["url"] = json!("https://private.test/hidden-image");
+    let file = &mut blocks[1]["items"][0][0];
+    file["extra"][3] = json!("https://files.slack.com/files-tmb/T1-F2/hidden-thumb");
+    file["extra"][4] = json!(
+        "See <https://files.slack.com/files-pri/T1-F2/hidden-doc|preview> and <https://example.test/guide>"
+    );
+    file["url_private"] = json!("https://private.test/hidden-view");
+    file["url_private_download"] = json!("https://private.test/hidden-download");
+    let page = json!({"ok":true,"messages":[
+        {"ts":"1760000000.000001","user":"UAPP","blocks":blocks,
+         "text":"source=https://files.slack.com/files-pri/T1-F2/hidden-fallback"},
+        {"ts":"1760000000.000002","text":"plain"}
+    ]});
+    check_slack_reads(&component, &page, "3 --blocks", |output, result| {
+        assert!(!output.contains("hidden-"));
+        assert_eq!(result["messages"][0]["text"], "source=");
+        assert_eq!(result["messages"][0]["blocks"], expected);
+        assert_eq!(result["messages"][1]["text"], "plain");
+        assert!(result["messages"][1].get("blocks").is_none());
+    })
+}
+
+#[test]
+fn both_slack_reads_filter_each_comma_separated_link() -> Result<(), Box<dyn std::error::Error>> {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let private = "https://files.slack.com/files-pri/T1-F2/hidden-doc";
+    let links = format!("https://files.slack.com/,{private} {private},https://example.test/guide");
+    let page = json!({"ok":true,"messages":[{
+        "ts":"1760000000.000001","user":"UAPP","text":links,
+        "blocks":[{"type":"future","items":[{"text":links}]}]
+    }]});
+    check_slack_reads(&component, &page, "1 --blocks", |output, result| {
+        let expected = "https://files.slack.com/, ,https://example.test/guide";
+        let message = &result["messages"][0];
+        assert_eq!(message["text"], expected);
+        assert_eq!(message["blocks"][0]["items"][0]["text"], expected);
+        assert!(!output.contains("hidden-doc"));
+    })
 }
 
 const FOOTER: &str = "\u{203a} model-a \u{b7} 2 steps \u{b7} 3 s";
@@ -459,7 +580,7 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
         "  chat slack threads [--since TS]  this Slack conversation's threads, newest activity first\n"
     ));
     assert!(root.contains(
-        "  chat slack get thread TS last N  the N newest messages (1-100) of thread TS here\n"
+        "  chat slack get thread TS last N  thread TS\n  --blocks shows your bot's own progress cards and counts them toward N\n"
     ));
     assert_eq!(root, help(&["--help"]));
     assert!(root.lines().any(|line| {
@@ -478,7 +599,26 @@ fn native_help_lists_every_verb_and_says_direct_messages_need_no_follow() {
     assert!(root.len() < 2048, "{} bytes", root.len());
     let other_ids = root.replacen("<@U0123ABC>", "", 1);
     assert!(!other_ids.contains("<@U") && !other_ids.contains("<@W"));
+    for page in [
+        help(&["slack", "threads", "--help"]),
+        help(&["discord", "get", "last", "--help"]),
+    ] {
+        assert!(!page.contains("--blocks"));
+    }
     let slack = help(&["slack", "--help"]);
+    for command in [
+        "slack get",
+        "slack get last",
+        "slack get thread 1760000000.000001 last",
+    ] {
+        let words = format!("{command} --help");
+        let page = help(&words.split_whitespace().collect::<Vec<_>>());
+        assert!(
+            page.contains("--blocks")
+                && page.contains("your bot's own progress cards and count them toward N"),
+            "{page}"
+        );
+    }
     let import = help(&["slack", "import", "--help"]);
     for page in [&slack, &import] {
         assert!(page.contains(
