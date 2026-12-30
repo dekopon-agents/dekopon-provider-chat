@@ -1,46 +1,166 @@
-# dekopon-provider-chat
+# Chat history and messages for Dekopon
 
-A Wasm provider for broker-scoped chat history and message proposals. It does not change automatic platform recall. Its separate `chat.slack.history.read` and `chat.discord.history.read` capabilities serve `chat slack get last N` and `chat discord get last N`, where `N` is an integer from 1 to 100. A third, `chat.slack.threads.read`, serves `chat slack threads [--since TS]` and `chat slack get thread TS last N` over other threads of the same attested Slack conversation. `chat send` and arbitrary channels, workspace IDs and URLs are not accepted; the only thread inputs are the timestamps of `get thread` and `import --thread`, both used inside the attested channel. The provider exposes no file bytes and leaves message delivery to the gateway.
+Gives a [Dekopon](https://github.com/dekopon-agents/dekopon) agent `chat`, for the conversation it is in:
 
-For a first read, follow the [Slack](tests/fixtures/README.md#slack-thread) or [Discord](tests/fixtures/README.md#discord-text-channel) setup. Each selects one history grant from the offline fixture. The full fixture also permits Slack posts.
+- On Slack it reads the thread and other threads of the same conversation, lists who is there, reads a
+  canvas or takes in a file somebody attached, and posts, edits and deletes its own messages.
+- On Discord it reads the channel and posts.
+- On WhatsApp it posts.
 
-An authorized call emits one JSON object with `messages` (oldest first) and `truncated` (true only when older messages were seen and omitted from the returned window). Each message has `id`, raw platform `author`, `time`, `text` and `assets`. Each asset lists `id`, `name`, `mime` and `size` (null when absent). Use `chat slack import` with the message and file IDs to request a Slack file. Empty authorized history returns `{"messages":[],"truncated":false}`. A failed page fails the read. Decoded response bytes are bounded by the broker grant (`maxResponseBytes: 524288` in the offline fixture), not a guest cap; a too-large response asks for fewer messages. A Discord read takes at most two pages. A Slack read takes at most 12 requests; when those do not reach all of the newest N messages, the object starts with one more field, `incomplete`, a sentence that says how far the read got: either the end of the thread was not reached, so the messages are older ones, or only the newest few were. A complete read has no such field.
+It can't name a channel, a workspace or an address. The broker fills those in from the message that woke
+the agent, so it never reads another conversation.
 
-Slack and Discord `get` commands and `chat slack threads` mark empty text as `[no plain text: this message has content that isn't shown here]` when they omit blocks, attachments or embeds. Thread previews use this mark even for image-only attachments. Slack `get` commands count a displayed image description as text and add `; --blocks shows it]` to the mark when the flag would reveal hidden blocks. A message with only files keeps empty text. The `get` commands list those files in `assets`.
+## In Slack or Discord
 
-Read failures name the service and report the HTTP status, a transport cause or a Slack error code of up to 64 lowercase ASCII letters, digits and underscores. No other error body fields appear. Rate limits exit 75 and give the `Retry-After` delay in seconds, rounding fractions up. Without a usable delay the advice is `try again later`. Timeouts exit 124. Other service failures exit 1. The provider never sleeps or retries. A broker refusal says the request was never sent. These rules also cover the member list and both steps of a canvas read.
+You need a gateway that already [answers in Slack](https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#slack)
+or Discord. Posting, editing and deleting use the gateway's own login, and need nothing more. So does
+taking in a file, for which that app needs `files:read` and Slack history as below. Reading needs this:
 
-Both Slack `get` commands append up to four image descriptions to the message text before the 4,096-character limit. These include GIFs from Slack’s GIF button and skip link previews. The provider quotes the image block’s alt text and HTTPS URL when available. It never fetches the image or adds it to `assets`. When Slack supplies reactions, `reactions` lists each `name`, `count` and `users` array of user IDs. Slack can return fewer IDs than the count or omit reactions altogether. The bot’s own 🍊 means working and 👀 means seen.
+- **Slack history:** `channels:history` for public channels, `groups:history` for private ones,
+  `im:history` for direct messages, `mpim:history` for group ones. The bot has to be in the conversation.
+- **Slack members:** `users:read`, and `channels:read`, `groups:read`, `im:read` or `mpim:read` for the
+  same four.
+- **Slack canvases:** `canvases:read` beside the history. Slack gives the same answer for a canvas that is
+  gone and one the bot may not see.
+- **Discord history:** Check effective View Channel and Read Message History permissions after channel
+  overrides. Without the latter, history looks empty. For ordinary server messages, enable Message
+  Content on the Developer Portal’s Bot page and get approval if required.
 
-Use `chat slack get last 3 --blocks` or `chat slack get thread 1760000000.000100 last 3 --blocks` to include the bot's own progress cards and count them toward N. Each message with blocks includes the saved `blocks` JSON, with private file URLs removed. Count the tasks Slack stored in the plan. If the response is too large, ask for fewer messages.
+After adding a Slack permission, reinstall the app.
 
-By default, on Slack the provider leaves out the bot's own progress cards: messages from the bot itself whose first block has the type `plan`, whether the card is running, finished or stopped. They are not returned, do not count toward N and do not set `truncated`. Anyone else's message with such a block, and text that only looks like a card's title, come back unchanged. It also removes the trailing `› model · steps · time` footer from the bot's own uploaded-file replies only when it matches the final `dekopon-footer:<UUIDv4>` context block. On Discord, it removes the final `-# …` line, and the blank line before it, from a bot's message only when that line is the gateway's: text between two U+2063 marks, or `model · steps · time`. A bot's message with an empty `content` returns the descriptions of its embeds in the gateway's finished-answer color (`0xf28c28`), without their footer and fields; an answer still being written has no such color and gets the no-plain-text mark. "A bot" is any author Discord flags `bot`, since the grant allows no request that names the agent's own account, so another bot's message in exactly these forms is read the same way. A person's message is never changed this way. After any footer removal, Slack and Discord reads keep the first 4,096 characters of each message. Only longer messages get an extra line in `text`, such as `[this read shows the first 4096 of 5000 characters; the chat has the rest]`. Shortening a message leaves the page's `truncated` flag unchanged.
+## Install
 
-`chat slack import <message_ts> <file_id>` proposes `chat.slack.asset.import`. On a gateway that supports this action, an authorized call verifies the file attachment against that message in the current Slack thread and returns a `chat-asset:` reference. Grant it separately from history. The gateway keeps the private Slack download URL and resolves the imported file on use.
+These steps let an agent read its Slack thread and post in it. Run them where `broker.yaml` is, and put
+your own names in place of `starter`, `alice`, `dekopon-gatewayd` and, for the gateway's Slack transport,
+`slack`. They need Dekopon 0.134.0 or later.
+For history alone, omit `chat.slack.message.post` from both the broker entry and the permit.
 
-`chat slack import --thread ROOT <message_ts> <file_id>` does the same for a file in another thread of the same conversation. It proposes `chat.slack.threads.import` with exactly `thread_ts`, `message_ts` and `file_id`. `ROOT` is the `ts` that `chat slack threads` prints and must be a canonical Slack timestamp; anything else is refused before any proposal. The gateway looks for the thread only in the attested conversation, and only a gateway that supports this action can serve it. The provider sends no HTTP, so the capability needs a broker entry with `timeoutMs` only and its own Cedar grant, separate from `chat.slack.asset.import`.
+1. Download the plugin and check it.
 
-Use `message post` to send a separate update in the current conversation, for example `chat discord message post "Build finished"`. Each command proposes one capability. The gateway acts after broker authorization and selects the destination from the attested conversation. Only Slack supports the other message commands below. The gateway checks that `edit` and `delete` touch only a message the agent posted in this conversation.
+   ```sh
+   cd providers
+   base=https://github.com/dekopon-agents/dekopon-provider-chat/releases/latest/download
+   curl -fsSLO "$base/chat-provider.wasm"
+   curl -fsSLO "$base/chat-provider.wasm.sha256"
+   chmod go-w chat-provider.wasm
+   shasum -a 256 -c chat-provider.wasm.sha256
+   cd ..
+   ```
 
-| Command | Capability | Input | Effect, risk |
-| --- | --- | --- | --- |
-| `chat slack message post [TEXT]` | `chat.slack.message.post` | `text` (omitted without TEXT) | external write, medium |
-| `chat discord message post [TEXT]` | `chat.discord.message.post` | `text` (omitted without TEXT) | external write, medium |
-| `chat whatsapp message post [TEXT]` | `chat.whatsapp.message.post` | `text` (omitted without TEXT) | external write, medium |
-| `chat slack message edit TS TEXT` | `chat.slack.message.edit` | `ts`, `text` | external write, medium |
-| `chat slack message delete TS` | `chat.slack.message.delete` | `ts` | external write, medium |
-| `chat slack message permalink TS` | `chat.slack.message.permalink` | `ts` | read-only, low |
+   For a broker that stays up, [install](https://dekopon-agents.github.io/providers/ship/#install)
+   `ghcr.io/dekopon-agents/provider-chat` by digest instead, with
+   `providerSet: {lockPath: providers.lock.yaml, storePath: store}` in place of `providers:`.
 
-`post` without TEXT posts only the files queued for the reply. `TS` must be a canonical Slack timestamp, and TEXT must not be blank; anything else, and piped stdin, is a usage error before any proposal. These commands send no HTTP. Each needs a broker entry with `timeoutMs` only (no `http`, no credential) and its own Cedar grant. The [offline fixture](tests/fixtures/broker.yaml) shows the Slack entries.
+2. In `broker.yaml`, add this under `providers:`
 
-`chat slack canvas read MESSAGE_TS FILE_ID` returns one JSON object with `canvasId`, `messageTs` and `markdown` for a native Slack canvas attached to that exact message in the current thread. Use the message timestamp and file ID from the Slack history metadata. The read invokes a separately authorized `chat.slack.canvas.locate` child. Its one GET uses the broker template to pin `channel` and `ts` to the attested conversation and thread. Only an exact `application/vnd.slack-docs` attachment match permits one POST to Slack's [Markdown content endpoint](https://docs.slack.dev/reference/methods/canvases.getContent/). Configure the two grants, the one-request endpoint constraints and exact credential bindings as in the [offline fixture](tests/fixtures/broker.yaml). Slack requires history access for the thread and `canvases:read` for the content. A missing or unsupported attachment fails before the POST. Slack can report the same content refusal for a missing canvas and one the calling bot cannot view.
+   ```yaml
+     - providers/chat-provider.wasm
+   ```
 
-The provider sends GET `https://slack.com/api/conversations.replies?limit=L`, where `L = min(200, max(20, 4 × N))` on every request. For N=1–5 the page limit is 20; for N=6–49 it is 4 × N; for N=50–100 it is 200. Reducing N across these ranges can shrink a request enough to fit the broker's decoded-byte grant. A thread that fits that first page takes no more. Slack hands a thread out from its first message forward, so for a longer one the provider sends up to ten more of the same request with `oldest=TS` added, moving `TS` until a page that ends the thread holds the newest N. It aims with the `latest_reply` Slack puts on the thread's root and checks the aim against each page's `has_more`; without that field it searches by time alone, which reaches the end of a thread of about a hundred messages but can miss that of one of several hundred. It keeps only the newest N messages while it reads, and a message posted during the read is neither repeated nor leaves a gap. When a later page shows that the thread has grown past the end already read, the provider reads on to the new end. A failed page fails the read. To learn the bot's own user ID, which it compares with each eligible message's `user`, the provider sends at most one GET `https://slack.com/api/auth.test` (no query) per read: right after the first page that holds a message starting with a `plan` block, or else after paging when a fetched page holds a message whose final block is that footer marker. A read that meets neither sends none. A failed `auth.test` leaves all cards and footers in place, and nothing from its response reaches output. A Slack read therefore makes at most 12 requests, usually two to four for a long thread. **It does not send `channel` or `ts`.** The owner must attach one broker request template pinning `channel: conversation.id` and `ts: conversation.thread` to the attested `ChatScopeClaim`, allowing only `limit` and `oldest`. It must also attach a query-free GET `/api/auth.test` template, allow `maxRequests: 12`, and give the binding of each credential an agent lists for it (`agents.<id>.credentials.chat`) `maxInjections: 12`. Under a grant without `oldest`, a thread of one page still reads, and a longer one fails. The provider's error names the field and both counts, but a broker that does not pass on a refused provider's error text shows only its own refusal, such as `denied`: if long threads fail that way, check this grant first. [The offline fixture](tests/fixtures/broker.yaml) shows the required host, request budget, methods and templates. Without a claim/thread slot, broker invocation refuses before HTTP; a Classic-mode DM without a thread cannot use this capability. Classic-mode Slack channel roots and Agent-mode DMs and channel roots carrying their own root thread slot can read only that root via replies, never `conversations.history`. Discord sends `https://discord.com/api/v10/channels/{conversation.apiChannel}/messages?limit=N+1` (at most 51 per page, with `before` for a second page) to observe whether an older message is omitted; a full final page without an observed extra message alone does not establish truncation. Its single path template replaces that slot with the attested channel or thread ID; a foreign channel denies before DNS. Discord attachments remain descriptive only. Discord may return HTTP 200 with an empty array when Read Message History permission is absent; this provider cannot distinguish that response from genuinely empty authorized history. A provider manifest alone is *not* authorization: the broker's credential, constraint set and Cedar grant remain separate owner actions. The example credential in tests is synthetic and must never be deployed. Replace the fixture transports with the names your gateway attests.
+   this under `capabilities:`, with its indentation,
 
-`chat slack threads [--since TS]` and `chat slack get thread TS last N` propose `chat.slack.threads.read`, granted separately from `chat.slack.history.read`. `TS` must be a canonical Slack timestamp (ten digits without a leading zero, a dot, six digits); anything else is refused before any request. The listing sends GET `https://slack.com/api/conversations.history?limit=100` (plus `cursor`) for at most three pages, plus one GET `https://slack.com/api/auth.test` when a root it would list starts with a `plan` block, and emits `threads` and `truncated`. The bot's own progress cards are not listed, even one that people replied to; `get thread` with its `ts` still reads those replies. `replies` is Slack's own count, so it includes cards. Each thread has the root `ts`, `replies`, `latest_reply` (null without replies) and the first 280 characters of the root `text`. Only a longer one gets an extra line, such as `[first 280 of 1914 characters]`; `get thread` reads more of it. A root without replies counts its own `ts` as its activity; replies posted to the channel are not roots. Threads come newest activity first. `--since` keeps threads whose latest activity is after `TS`; it compares `latest_reply`, not the root `ts`, so an old root with a new reply is kept. `truncated: true` means the three pages ran out before the oldest root, and the order then holds only among the roots read. Only a truncated list includes the `note` field, which says “Only the newest part of this conversation was checked. Older threads are missing, even ones with new replies.” `get thread` sends GET `https://slack.com/api/conversations.replies?ts=TS&limit=L` and has `get last`'s output, page sizes, later reads with `oldest`, 12-request bound, card and footer handling and conditional `auth.test`. **Neither sends `channel`.** The owner attaches three templates to this capability: GET `/api/conversations.history` pinning `channel: conversation.id` and allowing `latest`, `limit` and `cursor`; GET `/api/conversations.replies` pinning `channel: conversation.id` and allowing `ts`, `limit` and `oldest`; and the query-free GET `/api/auth.test`, with `maxRequests: 12`, `maxResponseBytes: 524288`, and credential bindings with `maxInjections: 12`. The grant's reach is the whole attested conversation, not only its threads: the first 280 characters of each of the newest 300 top-level messages and the length of a longer one, plus the full text of any message or thread named by its ts (the provider returns at most 4,096 characters of each message); it needs no thread slot, so on a Classic-mode DM, which `chat.slack.history.read` cannot serve, it reads `conversations.history`. The pinned channel keeps a thread timestamp from another conversation scoped here. If Slack returns `thread_not_found`, the command prints `no thread TS in this conversation; chat slack threads lists them` with the requested timestamp and exits 1. A timestamp that happens to match a message here reads that message's thread in this conversation.
+   ```yaml
+     chat:
+       constraints: {timeoutMs: 10000}
+       capabilities:
+         chat.slack.message.post: {}
+         chat.slack.history.read:
+           constraints:
+             http:
+               allowedHosts: [slack.com]
+               allowedMethods: [GET]
+               maxRequests: 12
+               maxRequestBytes: 1024
+               maxResponseBytes: 524288
+               requestTemplates:
+                 - method: GET
+                   path: /api/conversations.replies
+                   query:
+                     pinned: {channel: conversation.id, ts: conversation.thread}
+                     allowed: [limit, oldest]
+                 - method: GET
+                   path: /api/auth.test
+   ```
 
-`providerSettings.chat.slackBaseUrl` replaces the Slack API origin (default `https://slack.com`) for every Slack read, for loopback tests; Discord keeps `https://discord.com`. Unknown settings keys are refused. The broker's grant still decides what the origin may reach.
+   and this against the left margin. Where the file has one of these keys already, add to it.
 
-To validate locally, [check the history grants offline](tests/fixtures/README.md#verify-offline) and run the [agent guide](AGENTS.md) gates.
+   ```yaml
+   secretMapPath: secret-map.yaml
+   agents:
+     starter:
+       credentials:
+         chat: [drn:secret:chat/slack-history]
+   ```
 
-`chat slack members` proposes `chat.slack.members.read` (`ReadOnly`, `Low`, closed empty input) and emits `{"members":[{"id","name","realName","displayName"}]}` for the attested Slack conversation, so a model can tell who an id in a message is, itself included, and mention someone by their real id instead of inventing one. The first row is the agent's own and has one more key, `"you": true`, which no other row has. The other four keys are on every row and a name Slack does not supply is `null`; `id` is verbatim (`W...` ids included); deleted users and other bots (`is_bot`, `USLACKBOT`) are dropped. It sends GET `https://slack.com/api/conversations.members?limit=200` (plus `cursor`), following `response_metadata.next_cursor` to the end, then one GET `https://slack.com/api/auth.test` (no query) for the agent's own id, then one GET `https://slack.com/api/users.info?user=ID` for each distinct id those pages returned in this invocation, so profiles stay inside the room. If the agent's id is not among those, its row has the id and null names. When `auth.test` fails (`ok:false`, a 429, a failed connection, an unusable answer), the people are still listed, without the agent's row, and the object starts with `youUnavailable`, the code and message of the failure, such as `throttled: Slack rate limited the member list; try again after 30 seconds`. Two cases still end the whole call, as for any request: the broker's grant refuses `auth.test`, or the call's time runs out. **It never sends `channel`.** The owner attaches three templates with `maxRequests: 34`: GET `/api/conversations.members` pinning `channel: conversation.id` and allowing `limit` and `cursor`, GET `/api/users.info` allowing `user`, and the query-free GET `/api/auth.test`, with a credential binding allowing 34 injections on exactly those three paths. The credential must be the agent's own bot token, since `auth.test` names whoever owns the token. The 34 requests are at most 33 pages plus profiles, and `auth.test`; the broker needs `hostLimits.maxHttpRequests: 34`, since its default ceiling is 32. Widen the grant before or together with the provider: under a grant without `auth.test`, every `chat slack members` call fails. When the next page or the profiles cannot fit, the call fails with the nonzero `roster-too-large` and no roster: the message gives the exact member count if paging finished, otherwise "at least N". Slack `ok:false` maps like history (`permission-denied`, `throttled`, `history-unavailable`, `page-failed`), with `missing_scope` as its own `missing-scope`. Only the validated error code can come from the failure body. The methods need `users:read`, plus `channels:read`, `groups:read`, `im:read` or `mpim:read` for the conversation type. The root help says that `<@U0123ABC>` in a message is a person or an app by id, that `members` says who is who and which one is the agent, and that an agent that can't find out should go on with its best guess and say what it assumed. It also carries the mention rule: write `<@ID>` from the asker's own mention or one unambiguous `members` match, else ask the asker to @-mention the person.
+3. Put this in `secret-map.yaml`, with mode 0600 and your own `path`, in a directory that exists. It lets the broker use the bot token
+   for these two calls and nothing else.
+
+   ```yaml
+   apiVersion: dekopon.dev/secret-map/v1alpha1
+   mapRevision: "1"
+   secrets:
+     - drn: drn:secret:chat/slack-history
+       destinations: [slack.com]
+       source: {kind: secureFile, path: /etc/dekopon/slack-bot}
+       bindings:
+         - id: slack-history
+           capabilities: [chat.slack.history.read]
+           sink: httpBearer
+           allowedHosts: [slack.com]
+           allowedMethods: [GET]
+           allowedPaths:
+             - {match: exact, path: /api/conversations.replies}
+             - {match: exact, path: /api/auth.test}
+           allowQuery: true
+           maxInjections: 12
+   ```
+
+4. Add this to `policies.cedar`.
+
+   ```cedar
+   @id("starter-chat")
+   permit(principal == Dekopon::Principal::"alice",
+          action in [Dekopon::Action::"chat.slack.history.read",
+                     Dekopon::Action::"chat.slack.message.post"],
+          resource == Dekopon::Provider::"chat")
+   when { context has via && context.via == "dekopon-gatewayd"
+        && context has agent && context.agent == "starter"
+        && context has transport && context.transport == "slack" };
+   ```
+
+5. Save the bot token, which starts with `xoxb-`, and check the files. Then restart the broker and the
+   gateway, and in a Slack thread ask the agent what was said before it came.
+
+   ```sh
+   dekopon-brokerd --config broker.yaml secret set drn:secret:chat/slack-history
+   dekopon-brokerd check --materialized broker.yaml
+   ```
+
+## The rest
+
+The other commands are in the test setup: [broker.yaml](tests/fixtures/broker.yaml),
+[secret-map.yaml](tests/fixtures/secret-map.yaml) and [policies.cedar](tests/fixtures/policies.cedar). Copy an entry whole:
+its `pinned` lines are what keep the agent in its own conversation. Change its test names to yours. `chat.slack.asset.import`,
+`chat.slack.threads.import`, `chat.discord.message.post` and `chat.whatsapp.message.post` aren't there.
+They need only a line like `chat.slack.message.post: {}` and a permit.
+
+- Each capability that makes HTTP requests needs its own binding. List the logins under
+  `chat: {default: [...]}` as the test setup does. In a plain list only the first is used unasked, and
+  `chat` never asks.
+- In a direct message, each message that isn't a reply starts a thread. `chat slack get last 1` reads
+  the latest message in the current thread. `chat.slack.threads.read` reads the others.
+- `chat.slack.members.read` needs `maxHttpRequests: 34` under `hostLimits`, because the broker stops at 32,
+  and the agent's own bot token, because it tells the agent which of the people it is.
+- Reading a canvas takes both `chat.slack.canvas` entries. Keep the `forbid` that goes with them.
+
+## What it leaves open
+
+- What people wrote in the chat goes to the agent, and can steer it.
+- `chat.slack.threads.read` reaches every thread of the conversation, however old, for anybody you permit.
+
+## Licence
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you choose.
+
+Report a security hole [privately, in the main repository](https://github.com/dekopon-agents/dekopon/security/advisories/new),
+not in a public issue.
