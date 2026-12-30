@@ -1377,6 +1377,7 @@ fn read_discord(
     })
 }
 
+// Any bot, not only ours: the grant allows no request that names our own account. So another bot's message in exactly these forms is trimmed too.
 fn discord_text(message: &DiscordMessage) -> Cow<'_, str> {
     if !message.author.bot {
         return Cow::Borrowed(&message.content);
