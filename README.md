@@ -35,7 +35,7 @@ your own names in place of `starter`, `alice`, `dekopon-gatewayd` and, for the g
 `slack`. They need Dekopon 0.134.0 or later.
 For history alone, omit `chat.slack.message.post` from both the broker entry and the permit.
 
-1. Download the plugin and check it.
+1. For a local file, download and check the plugin, then add it under `providers:` in `broker.yaml`.
 
    ```sh
    cd providers
@@ -47,17 +47,16 @@ For history alone, omit `chat.slack.message.post` from both the broker entry and
    cd ..
    ```
 
-   For a broker that stays up, [install](https://dekopon-agents.github.io/providers/ship/#install)
-   `ghcr.io/dekopon-agents/provider-chat` by digest instead, with
-   `providerSet: {lockPath: providers.lock.yaml, storePath: store}` in place of `providers:`.
-
-2. In `broker.yaml`, add this under `providers:`
-
    ```yaml
      - providers/chat-provider.wasm
    ```
 
-   this under `capabilities:`, with its indentation,
+   For a broker that stays up, [install](https://dekopon-agents.github.io/providers/ship/#install)
+   `ghcr.io/dekopon-agents/provider-chat` by digest instead. Include all your providers in
+   `providers.yaml`. In `broker.yaml`, replace the `providers:` list with
+   `providerSet: {lockPath: providers.lock.yaml, storePath: store}`.
+
+2. For either install, add this under `capabilities:` in `broker.yaml`, with its indentation,
 
    ```yaml
      chat:
@@ -128,13 +127,26 @@ For history alone, omit `chat.slack.message.post` from both the broker entry and
         && context has transport && context.transport == "slack" };
    ```
 
-5. Save the bot token, which starts with `xoxb-`, and check the files. Then restart the broker and the
-   gateway, and in a Slack thread ask the agent what was said before it came.
+5. Save the bot token, which starts with `xoxb-`.
 
    ```sh
    dekopon-brokerd --config broker.yaml secret set drn:secret:chat/slack-history
+   ```
+
+   For a local file, run
+
+   ```sh
    dekopon-brokerd check --materialized broker.yaml
    ```
+
+   For a digest install, use a private check directory separate from the live store.
+
+   ```sh
+   dekopon-brokerd check --materialized --provider-set providers.yaml --store check-store broker.yaml
+   ```
+
+   After the check passes, restart the broker and the gateway, and in a Slack thread ask the agent
+   what was said before it came.
 
 ## The rest
 
