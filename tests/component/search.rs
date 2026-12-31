@@ -29,12 +29,22 @@ fn search(
     place: &str,
     pages: Vec<(&str, Response)>,
 ) -> TestResult<ComponentOutput> {
+    search_for(component, capability, place, "blue tiles", pages)
+}
+
+fn search_for(
+    component: &std::path::Path,
+    capability: &str,
+    place: &str,
+    phrase: &str,
+    pages: Vec<(&str, Response)>,
+) -> TestResult<ComponentOutput> {
     let (service, host, slot) = match capability {
         SLACK => ("slack", "slack.com", ChatSlot::ConversationId),
         DISCORD => ("discord", "discord.com", ChatSlot::ConversationApiChannel),
         _ => return Err("unexpected capability".into()),
     };
-    let input = proposal(service, capability, "blue tiles")?;
+    let input = proposal(service, capability, phrase)?;
     let fixture: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("../fixtures/broker.yaml"))?;
     let templates: Vec<RequestTemplate> = serde_yaml_ng::from_value(
@@ -441,6 +451,169 @@ fn search_fails_without_partial_results_on_throttle_denial_or_unreadable_history
         panic!("one allowed request must not pass off a partial result as complete")
     };
     assert_eq!(refusal.http_calls.len(), 1);
+    use dekopon_broker_host::{BrokerHostError, HostCallRejection};
+    assert!(
+        matches!(
+            *refusal.error,
+            BrokerHostError::HostCallRejected {
+                reason: HostCallRejection::Http(
+                    dekopon_http_host::PolicyViolation::HostCallLimit {
+                        max_requests: Some(1)
+                    }
+                ),
+                ..
+            }
+        ),
+        "{refusal:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn search_removes_private_urls_with_ports_and_commas_before_matching() -> TestResult {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let links = "https://FILES.slack.com:443/files-pri/T1-F1/doc <https://cdn.discordapp.com:443/attachments/1/2/file.png?hm=hidden> https://media.discordapp.net/attachments/1/2/file,1.png?ex=3&hm=hidden";
+    let content = format!("blue tiles {links} end");
+    for (capability, place, path, page) in [
+        (
+            SLACK,
+            "CFIXTURE",
+            ROOTS,
+            json!({"ok":true,"messages":[
+                {"ts":"1760000000.000001","text":content}
+            ]}),
+        ),
+        (
+            DISCORD,
+            "456",
+            MESSAGES,
+            json!([
+                {"id":"321","author":{"id":"234"},"timestamp":"2026-01-01T00:00:00Z","content":content}
+            ]),
+        ),
+    ] {
+        let result = success(search(
+            &component,
+            capability,
+            place,
+            vec![(path, response(page.clone()))],
+        )?)?;
+        assert_eq!(result["hits"][0]["untrusted_quote"], "blue tiles  <>  end");
+        let hidden = success(search_for(
+            &component,
+            capability,
+            place,
+            "hidden",
+            vec![(path, response(page))],
+        )?)?;
+        assert_eq!(hidden["hits"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn slack_search_reports_plan_limited_history_even_on_a_miss() -> TestResult {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let page = json!({"ok":true,"has_more":false,"is_limited":true,"messages":[
+        {"ts":"1760000000.000001","text":"recent"}
+    ]});
+    let result = success(search(
+        &component,
+        SLACK,
+        "CFIXTURE",
+        vec![(ROOTS, response(page))],
+    )?)?;
+    assert_eq!(result["hits"], json!([]));
+    assert_eq!(result["searched"], 1);
+    assert_eq!(result["older_pages_skipped"], true);
+    assert!(result["note"].as_str().unwrap().contains("Slack"));
+    Ok(())
+}
+
+#[test]
+fn slack_search_decodes_visible_characters_once_in_roots_and_replies_only() -> TestResult {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let phrase = "R&D budget -> <5k";
+    let encoded = "R&amp;D budget -&gt; &lt;5k &amp;lt;";
+    let root = json!({"ts":"1760000000.000001","text":encoded,"reply_count":1});
+    let reply = json!({"ts":"1760000000.000002","text":encoded});
+    let result = success(search_for(
+        &component,
+        SLACK,
+        "CFIXTURE",
+        phrase,
+        vec![
+            (ROOTS, response(json!({"ok":true,"messages":[root]}))),
+            (
+                REPLIES,
+                response(json!({"ok":true,"messages":[root,reply]})),
+            ),
+        ],
+    )?)?;
+    assert_eq!(result["hits"].as_array().unwrap().len(), 2);
+    for hit in result["hits"].as_array().unwrap() {
+        assert_eq!(hit["untrusted_quote"], format!("{phrase} &lt;"));
+        assert_eq!(hit["shortened"], false);
+    }
+    let page = json!([{"id":"123","author":{"id":"234"},"timestamp":"2026-01-01T00:00:00Z","content":encoded}]);
+    let result = success(search_for(
+        &component,
+        DISCORD,
+        "456",
+        phrase,
+        vec![(MESSAGES, response(page))],
+    )?)?;
+    assert_eq!(result["hits"], json!([]));
+    let page =
+        json!({"ok":true,"messages":[{"ts":"1760000000.000001","text":"&amp;".repeat(128)}]});
+    let long = "&".repeat(128);
+    let result = success(search_for(
+        &component,
+        SLACK,
+        "CFIXTURE",
+        &long,
+        vec![(ROOTS, response(page))],
+    )?)?;
+    assert_eq!(result["hits"][0]["untrusted_quote"], long);
+    Ok(())
+}
+
+#[test]
+fn slack_search_counts_broadcasts_once_and_follows_updated_roots_only() -> TestResult {
+    let component = component_path().expect(COMPONENT_REQUIRED);
+    let root = json!({"ts":"1760000000.000001","text":"decision"});
+    let broadcast = json!({"ts":"1760000000.000002","thread_ts":root["ts"],"subtype":"thread_broadcast","text":"blue tiles"});
+    let other = json!({"ts":"1760000000.000003","thread_ts":"1750000000.000001","subtype":"thread_broadcast","text":"blue tiles"});
+    let mut updated = root.clone();
+    updated["reply_count"] = json!(2);
+    let reply = json!({"ts":"1760000000.000004","text":"blue tiles"});
+    let result = success(search(
+        &component,
+        SLACK,
+        "CFIXTURE",
+        vec![
+            (
+                ROOTS,
+                response(
+                    json!({"ok":true,"messages":[other,broadcast,root],"has_more":true,"response_metadata":{"next_cursor":"a"}}),
+                ),
+            ),
+            (
+                &format!("{ROOTS}&cursor=a"),
+                response(json!({"ok":true,"messages":[updated]})),
+            ),
+            (
+                REPLIES,
+                response(json!({"ok":true,"messages":[updated,broadcast,reply]})),
+            ),
+        ],
+    )?)?;
+    assert_eq!(result["searched"], 4);
+    assert_eq!(result["threads_with_skipped_replies"], 0);
+    assert_eq!(result["hits"].as_array().unwrap().len(), 3);
+    assert_eq!(result["hits"][0]["id"], reply["ts"]);
+    assert_eq!(result["hits"][1]["root"], other["thread_ts"]);
+    assert_eq!(result["hits"][2]["root"], root["ts"]);
     Ok(())
 }
 

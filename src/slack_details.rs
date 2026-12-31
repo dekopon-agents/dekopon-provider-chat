@@ -81,20 +81,11 @@ fn remove_file_links(text: &mut String) {
     if !text.contains("/files-") {
         return;
     }
-    *text = super::filter_links(text, text.len(), |token| {
-        let lower = token.to_ascii_lowercase();
-        ["https://files.slack", "http://files.slack"]
-            .into_iter()
-            .filter_map(|prefix| lower.find(prefix))
-            .find(|&start| {
-                Url::parse(&token[start..]).is_ok_and(|url| {
-                    matches!(
-                        url.host_str(),
-                        Some("files.slack.com" | "files.slack-gov.com")
-                    ) && (url.path().starts_with("/files-pri/")
-                        || url.path().starts_with("/files-tmb/"))
-                })
-            })
+    *text = super::filter_links(text, text.len(), "<>|\",", |url| {
+        matches!(
+            url.host_str(),
+            Some("files.slack.com" | "files.slack-gov.com")
+        ) && (url.path().starts_with("/files-pri/") || url.path().starts_with("/files-tmb/"))
     });
 }
 

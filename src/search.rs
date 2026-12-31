@@ -75,23 +75,14 @@ pub(super) struct Search {
     hits: Vec<Hit>,
 }
 
-fn file_link(token: &str) -> Option<usize> {
-    let lower = token.to_ascii_lowercase();
-    lower.match_indices("http").find_map(|(start, rest)| {
-        let url = &lower[start + rest.len()..];
-        let path = url
-            .strip_prefix("s://")
-            .or_else(|| url.strip_prefix("://"))?;
-        [
-            "files.slack.com/",
-            "files.slack-gov.com/",
-            "cdn.discordapp.com/attachments/",
-            "media.discordapp.net/attachments/",
-        ]
-        .iter()
-        .any(|host| path.starts_with(host))
-        .then_some(start)
-    })
+fn file_link(url: &url::Url) -> bool {
+    match url.host_str().map(|host| host.trim_end_matches('.')) {
+        Some("files.slack.com" | "files.slack-gov.com") => true,
+        Some("cdn.discordapp.com" | "media.discordapp.net") => {
+            url.path().to_ascii_lowercase().starts_with("/attachments/")
+        }
+        _ => false,
+    }
 }
 
 impl Search {
@@ -116,7 +107,7 @@ impl Search {
         self.text_cut += usize::from(cut.is_some());
         let end = cut.map_or(text.len(), |(end, _)| end);
         let text = if text[..end].contains("://") {
-            Cow::Owned(filter_links(text, end, file_link))
+            Cow::Owned(filter_links(text, end, "<>|\"", file_link))
         } else {
             Cow::Borrowed(&text[..end])
         };
@@ -232,6 +223,16 @@ impl SlackSearch<'_> {
         } else {
             &message.user
         };
+        let decoded;
+        let text = if text.contains('&') {
+            decoded = text
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&");
+            &decoded
+        } else {
+            text
+        };
         self.result
             .check(&message.ts, &message.ts, author, Some(root), text);
         Ok(())
@@ -244,7 +245,7 @@ impl SlackSearch<'_> {
         remaining: &mut u32,
     ) -> Result<(), HistoryError> {
         let mut after = None;
-        let mut count = 0;
+        let mut replies = BTreeSet::new();
         while *remaining > 0 {
             *remaining -= 1;
             let page = reply_page(Some(root), THREAD_PAGE, after, self.base, self.send)?;
@@ -258,13 +259,13 @@ impl SlackSearch<'_> {
                     continue;
                 }
                 after = after.max(Some(at));
-                if self.seen.insert(message.ts.clone()) {
-                    count += 1;
+                if message.ts != root && replies.insert(at) && self.seen.insert(message.ts.clone())
+                {
                     self.visit(message, root, &raw)?;
                 }
             }
             if !page.has_more {
-                if count < expected {
+                if page.is_limited || (replies.len() as u64) < expected {
                     self.result.threads_with_skipped_replies += 1;
                 }
                 return Ok(());
@@ -295,7 +296,7 @@ pub(super) fn slack(
     };
     let mut remaining = REPLIES_READS;
     let mut cursor = None::<String>;
-    let mut threads = Vec::new();
+    let mut threads = BTreeMap::new();
     for index in 0..THREAD_PAGES {
         remaining -= 1;
         let page = history_page(cursor.as_deref(), base, scan.send)?;
@@ -304,36 +305,42 @@ pub(super) fn slack(
             if !canonical_ts(&root.ts) {
                 return Err(HistoryError::InvalidResponse);
             }
-            if root
-                .thread_ts
-                .as_ref()
-                .is_some_and(|thread| *thread != root.ts)
-                || !scan.seen.insert(root.ts.clone())
-            {
-                continue;
+            let thread = root.thread_ts.as_deref().unwrap_or(&root.ts);
+            if !canonical_ts(thread) {
+                return Err(HistoryError::InvalidResponse);
             }
-            let message =
-                serde_json::from_str(raw.get()).map_err(|_| HistoryError::InvalidResponse)?;
-            scan.visit(message, &root.ts, &raw)?;
-            if root.reply_count > 0 {
+            if scan.seen.insert(root.ts.clone()) {
+                let message =
+                    serde_json::from_str(raw.get()).map_err(|_| HistoryError::InvalidResponse)?;
+                scan.visit(message, thread, &raw)?;
+            }
+            if thread == root.ts && root.reply_count > 0 {
                 let activity = root.latest_reply.as_deref().unwrap_or(&root.ts);
-                threads.push((
-                    timestamp(activity).ok_or(HistoryError::InvalidResponse)?,
-                    root.ts,
-                    root.reply_count,
-                ));
+                let latest = timestamp(activity).ok_or(HistoryError::InvalidResponse)?;
+                let entry = threads.entry(root.ts).or_insert((latest, root.reply_count));
+                *entry = (*entry).max((latest, root.reply_count));
             }
+        }
+        if page.is_limited {
+            scan.result.older_pages_skipped = true;
+            scan.result.note = Some(
+                "Slack limited the history available on this plan. Older messages are missing.",
+            );
         }
         if !page.has_more {
             break;
         }
         if index + 1 == THREAD_PAGES {
             scan.result.older_pages_skipped = true;
-            scan.result.note = Some(THREADS_NOTE);
+            scan.result.note.get_or_insert(THREADS_NOTE);
             break;
         }
         cursor = Some(next_cursor(page.response_metadata, length)?);
     }
+    let mut threads: Vec<_> = threads
+        .into_iter()
+        .map(|(root, (latest, count))| (latest, root, count))
+        .collect();
     threads.sort_unstable();
     for (_, root, expected) in threads.into_iter().rev() {
         scan.replies(&root, expected, &mut remaining)?;
