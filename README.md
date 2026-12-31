@@ -2,9 +2,9 @@
 
 Gives a [Dekopon](https://github.com/dekopon-agents/dekopon) agent `chat`, for the conversation it is in:
 
-- On Slack it reads the thread and other threads of the same conversation, lists who is there, reads a
+- On Slack it reads and searches threads in the same conversation, lists who is there, reads a
   canvas or takes in a file somebody attached, and posts, edits and deletes its own messages.
-- On Discord it reads the channel and posts.
+- On Discord it reads, searches and posts in the current channel or thread.
 - On WhatsApp it posts.
 
 It can't name a channel, a workspace or an address. The broker fills those in from the message that woke
@@ -160,7 +160,7 @@ They need only a line like `chat.slack.message.post: {}` and a permit.
   `chat: {default: [...]}` as the test setup does. In a plain list only the first is used unasked, and
   `chat` never asks.
 - In a direct message, each message that isn't a reply starts a thread. `chat slack get last 1` reads
-  the latest message in the current thread. `chat.slack.threads.read` reads the others.
+  the latest message in the current thread. Searching the conversation needs `chat.slack.threads.read`.
 - `chat.slack.members.read` needs `maxHttpRequests: 34` under `hostLimits`, because the broker stops at 32,
   and the agent's own bot token, because it tells the agent which of the people it is.
 - Reading a canvas takes both `chat.slack.canvas` entries. Keep the `forbid` that goes with them.
@@ -168,6 +168,9 @@ They need only a line like `chat.slack.message.post: {}` and a permit.
 ## What it leaves open
 
 - What people wrote in the chat goes to the agent, and can steer it.
+- A search can miss older messages and replies. Slack shares 12 requests across threads and replies.
+  Discord search checks up to 100 messages in two requests, just in the thread when in one.
+  Neither searches long-term memory.
 - `chat.slack.threads.read` reaches every thread of the conversation, however old, for anybody you permit.
 
 ## Licence

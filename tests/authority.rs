@@ -18,7 +18,10 @@ fn fixture_world() -> TestResult<PolicyWorld> {
         .into_iter()
         .map(|capability| capability.id)
         .map(|capability| (capability, provider.clone()));
-    let world = PolicyWorld::new(["test-user".parse()?, "other-user".parse()?], capabilities)?;
+    let world = PolicyWorld::new(
+        ["test-user".parse()?, "other-user".parse()?, "room".parse()?],
+        capabilities,
+    )?;
     let secrets = [
         "slack-history",
         "slack-history-agent",
@@ -497,6 +500,171 @@ fn message_commands_are_proposed_and_permitted_only_under_their_own_grant() -> T
         assert_ne!(ungranted.len(), policies.len(), "{action} has a grant");
         let ungranted = PolicyEngine::new(&ungranted, &fixture_world()?).expect("policy");
         assert!(!ungranted.authorize(request).allowed, "{action}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_requires_the_speaker_agent_transport_scope_and_mapped_room() -> TestResult {
+    use dekopon_broker::{
+        Attestation, AuthenticatedContext, Broker, BrokerLimits, ChatScopeClaim, ConstraintCatalog,
+        ConstraintSet,
+    };
+    use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
+    use dekopon_core::Actor;
+
+    let component = std::env::var_os("DEKOPON_PROVIDER_COMPONENT").expect("built chat component");
+    let fixture = broker_fixture()?;
+    let limits = BrokerHostLimits {
+        max_http_requests: serde_yaml_ng::from_value(
+            fixture["hostLimits"]["maxHttpRequests"].clone(),
+        )?,
+        ..Default::default()
+    };
+    let registry = BrokerProviderRegistry::load([component], limits).await?;
+    let grant = serde_yaml_ng::from_value(fixture["identities"][0]["attestor"].clone())?;
+    let mut sets = Vec::new();
+    for capability in provider::manifest::<Chat>()?.capabilities {
+        let config = &fixture["capabilities"]["chat"]["capabilities"][capability.id.as_str()];
+        if !config.is_null() {
+            sets.push((
+                capability.id,
+                ConstraintSet {
+                    provider: "chat".parse()?,
+                    effect: capability.effect,
+                    risk: capability.risk,
+                    egress_profile: None,
+                    constraints: serde_yaml_ng::from_value(config["constraints"].clone())?,
+                },
+            ));
+        }
+    }
+    let speaker = "drn:slack:user:tfixture:ufixture";
+    let other = "drn:slack:user:tfixture:uother";
+    let discord = "drn:discord:user::123456789012345678";
+    let identities = IdentityDirectory::new([
+        (speaker.parse()?, "test-user".parse()?),
+        (discord.parse()?, "test-user".parse()?),
+        (other.parse()?, "other-user".parse()?),
+        (
+            "drn:slack:channel:tfixture:cmapped".parse()?,
+            "room".parse()?,
+        ),
+    ])?;
+    let policies = format!(
+        r#"{}
+@id("search-prompt")
+permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+@id("only-thread")
+permit(principal == Dekopon::Principal::"other-user",
+       action == Dekopon::Action::"chat.slack.history.read", resource);
+@id("search-agent")
+forbid(principal, action in [Dekopon::Action::"chat.slack.threads.read",
+                             Dekopon::Action::"chat.discord.history.read"], resource)
+unless {{ context has agent && context.agent == "fixture-agent" }};
+"#,
+        include_str!("fixtures/policies.cedar")
+    );
+    let broker = Broker::new(
+        registry,
+        "test-broker".parse()?,
+        PolicyEngine::new(&policies, &fixture_world()?)?,
+        ConstraintCatalog::new(sets)?,
+        identities,
+        BrokerLimits::default(),
+    )?;
+    let peer = AuthenticatedContext::new(
+        "test-gateway".parse()?,
+        Actor::Service {
+            principal: "test-gateway".parse()?,
+        },
+    )?;
+
+    for (service, user, conversation) in [
+        (
+            "slack",
+            speaker,
+            serde_json::json!({"kind":"thread","container":"tfixture","id":"cfixture","thread":"1760000000.000001"}),
+        ),
+        (
+            "discord",
+            discord,
+            serde_json::json!({"kind":"thread","container":"234","id":"345","thread":"456"}),
+        ),
+    ] {
+        let scope: ChatScopeClaim = serde_json::from_value(serde_json::json!({
+            "transport":format!("{service}.test"),"kind":service,"conversation":conversation,"trigger":"message"
+        }))?;
+        let attest = |user: &str, agent: &str, scope| -> TestResult<_> {
+            Ok(Attestation {
+                subjects: AttestedSubject::one(user.parse()?)?,
+                agent: agent.parse()?,
+                scope,
+                invocation: None,
+            })
+        };
+        let claim = attest(user, "fixture-agent", Some(scope.clone()))?;
+        let argv = [service, "search", "blue tiles"].map(str::to_owned);
+        let CommandRunOutcome::Proposed {
+            capability,
+            input,
+            secret_use: None,
+        } = broker
+            .run_command(&peer, Some(&grant), Some(&claim), "chat", &argv, false)
+            .await?
+        else {
+            panic!("expected one read proposal")
+        };
+        assert_eq!(input, serde_json::json!({"search":"blue tiles"}));
+        let resolve = |user: &str, agent: &str, scope| -> TestResult<_> {
+            let claim = attest(user, agent, scope)?;
+            let (context, refused) = broker.resolve_context(&peer, Some(&grant), &claim);
+            assert!(
+                refused.is_none(),
+                "session refused: {:?}",
+                refused.map(|r| r.reason)
+            );
+            Ok(context)
+        };
+        let allowed = resolve(user, "fixture-agent", Some(scope.clone()))?;
+        assert!(broker.authorize_invocation(&allowed, &capability).is_ok());
+        assert!(
+            broker.command_word_help(&allowed)["chat"].contains(&format!("chat {service} search"))
+        );
+        let denial = |context: &AuthenticatedContext| {
+            broker
+                .authorize_invocation(context, &capability)
+                .err()
+                .map(|r| r.reason)
+        };
+        assert_eq!(
+            denial(&resolve(user, "fixture-agent", None)?),
+            Some("chat-scope-required")
+        );
+        assert_eq!(
+            denial(&resolve(user, "different", Some(scope.clone()))?),
+            Some("policy-denied")
+        );
+        let mut wrong = scope.clone();
+        wrong.transport = "other.test".parse()?;
+        assert_eq!(
+            denial(&resolve(user, "fixture-agent", Some(wrong))?),
+            Some("policy-denied")
+        );
+        if service == "slack" {
+            let restricted = resolve(other, "fixture-agent", Some(scope.clone()))?;
+            assert!(
+                broker
+                    .authorize_invocation(&restricted, &"chat.slack.history.read".parse()?)
+                    .is_ok()
+            );
+            assert_eq!(denial(&restricted), Some("policy-denied"));
+            let mut mapped = scope;
+            mapped.conversation.id = "cmapped".into();
+            let context = resolve(user, "fixture-agent", Some(mapped))?;
+            assert_eq!(context.space_binding().unwrap().principal.as_str(), "room");
+            assert_eq!(denial(&context), Some("policy-denied"));
+        }
     }
     Ok(())
 }

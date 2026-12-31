@@ -157,47 +157,49 @@ async fn discord_foreign_channel_denies_before_dns() -> TestResult {
 }
 
 #[tokio::test]
-async fn discord_channel_uses_attested_full_uri() -> TestResult {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    let channel = "channel-claimed";
-    let mut grant = constraints("discord.history.read")?;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-    let address = listener.local_addr().expect("address");
-    let receiver = std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().expect("request");
-        let mut bytes = [0; 2048];
-        let n = socket.read(&mut bytes).expect("bytes");
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            .expect("reply");
-        String::from_utf8_lossy(&bytes[..n]).to_string()
-    });
-    grant.allowed_hosts = vec![address.to_string()];
-    grant.allow_plaintext_loopback = true;
-    let mut slots = ChatSlotValues::default();
-    slots.insert(ChatSlot::ConversationApiChannel, channel.into());
-    let mut client =
-        BufferedHttpClient::authorized(grant, HttpHostCeilings::default(), Duration::from_secs(3))
-            .expect("grant")
-            .with_chat_slots(slots);
-    let result = client
-        .send(Request {
-            method: "GET".into(),
-            uri: format!(
-                "http://{address}/api/v10/channels/{{conversation.apiChannel}}/messages?limit=1"
-            ),
+async fn native_only_discord_search_uses_the_attested_thread_on_the_wire() -> TestResult {
+    use dekopon_broker::{ChatTransportKind, Conversation};
+    use dekopon_chat_provider::Chat;
+    use dekopon_provider_sdk::provider::Response;
+    use dekopon_provider_sdk_testkit::{HttpScript, Native};
+
+    let conversation: Conversation = serde_json::from_value(serde_json::json!({
+        "kind":"thread","container":"234","id":"345","thread":"456"
+    }))?;
+    let mut claim = ChatSlotValues::default();
+    claim.insert(
+        ChatSlot::ConversationApiChannel,
+        conversation.api_channel(ChatTransportKind::Discord).into(),
+    );
+    let native = Native::<Chat>::new().http(HttpScript::new(
+        "discord.com",
+        "GET",
+        Response {
+            status: 200,
             headers: vec![],
-            body: vec![],
-        })
-        .await
-        .expect("claimed read");
-    assert_eq!(result.status, 200);
-    let captured = receiver.join().expect("receiver");
+            body: b"[]".to_vec(),
+        },
+    ));
+    let output = native.call("chat.discord.history.read", r#"{"search":"blue tiles"}"#);
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    let requests = native.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(request.headers.is_empty() && request.body.is_empty());
+    assert_eq!(request.method, "GET");
+    let path = request
+        .uri
+        .strip_prefix("https://discord.com")
+        .ok_or("unexpected origin")?;
+    let captured = wire_request(
+        constraints("discord.history.read")?,
+        HttpHostCeilings::default(),
+        claim,
+        path,
+    )
+    .await?;
     assert!(
-        captured.starts_with(&format!(
-            "GET /api/v10/channels/{channel}/messages?limit=1 HTTP/1.1\r\n"
-        )),
+        captured.starts_with("GET /api/v10/channels/456/messages?limit=51 HTTP/1.1\r\n"),
         "{captured}"
     );
     Ok(())
@@ -263,13 +265,13 @@ async fn attested_root_slots_only_send_their_own_replies_uri() -> TestResult {
 #[tokio::test]
 async fn attested_slots_admit_only_a_query_free_auth_test() -> TestResult {
     for capability in ["slack.history.read", "slack.members.read"] {
-        let captured = slack_wire(
+        let captured = wire_request(
             constraints(capability)?,
             HttpHostCeilings {
                 max_requests: 34,
                 ..HttpHostCeilings::default()
             },
-            true,
+            slots(true),
             "/api/auth.test",
         )
         .await?;
@@ -281,10 +283,10 @@ async fn attested_slots_admit_only_a_query_free_auth_test() -> TestResult {
     Ok(())
 }
 
-async fn slack_wire(
+async fn wire_request(
     mut grant: HttpConstraints,
     ceilings: HttpHostCeilings,
-    thread: bool,
+    claim: ChatSlotValues,
     uri: &str,
 ) -> TestResult<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -295,7 +297,7 @@ async fn slack_wire(
     grant.allowed_hosts = vec![address.to_string()];
     grant.allow_plaintext_loopback = true;
     let mut client = BufferedHttpClient::authorized(grant, ceilings, Duration::from_secs(3))?
-        .with_chat_slots(slots(thread));
+        .with_chat_slots(claim);
     let receive = async {
         let (mut socket, _) = listener.accept().await?;
         let mut bytes = [0; 2048];
@@ -351,10 +353,10 @@ async fn threads_history_and_replies_take_the_channel_from_the_attested_slot() -
         ),
         (true, "/api/auth.test", "/api/auth.test"),
     ] {
-        let captured = slack_wire(
+        let captured = wire_request(
             constraints("slack.threads.read")?,
             HttpHostCeilings::default(),
-            thread,
+            slots(thread),
             uri,
         )
         .await?;
