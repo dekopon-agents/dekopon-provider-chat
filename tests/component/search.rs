@@ -472,41 +472,49 @@ fn search_fails_without_partial_results_on_throttle_denial_or_unreadable_history
 #[test]
 fn search_removes_private_urls_with_ports_and_commas_before_matching() -> TestResult {
     let component = component_path().expect(COMPONENT_REQUIRED);
-    let links = "https://FILES.slack.com:443/files-pri/T1-F1/doc <https://cdn.discordapp.com:443/attachments/1/2/file.png?hm=hidden> https://media.discordapp.net/attachments/1/2/file,1.png?ex=3&hm=hidden";
-    let content = format!("blue tiles {links} end");
-    for (capability, place, path, page) in [
-        (
-            SLACK,
-            "CFIXTURE",
-            ROOTS,
-            json!({"ok":true,"messages":[
-                {"ts":"1760000000.000001","text":content}
-            ]}),
-        ),
-        (
-            DISCORD,
-            "456",
-            MESSAGES,
-            json!([
-                {"id":"321","author":{"id":"234"},"timestamp":"2026-01-01T00:00:00Z","content":content}
-            ]),
-        ),
-    ] {
-        let result = success(search(
-            &component,
-            capability,
-            place,
-            vec![(path, response(page.clone()))],
-        )?)?;
-        assert_eq!(result["hits"][0]["untrusted_quote"], "blue tiles  <>  end");
-        let hidden = success(search_for(
-            &component,
-            capability,
-            place,
-            "hidden",
-            vec![(path, response(page))],
-        )?)?;
-        assert_eq!(hidden["hits"], json!([]));
+    for folder in ["attachments", "ephemeral-attachments", "server-products"] {
+        let content = format!(
+            "blue tiles https://FILES.slack.com:443/files-pri/T1-F1/doc \
+             <https://cdn.discordapp.com:443/{folder}/1/2/file.png?hm=hidden> \
+             https://media.discordapp.net/{folder}/1/2/file,1.png?ex=3&hm=hidden end"
+        );
+        for (capability, place, path, page) in [
+            (
+                SLACK,
+                "CFIXTURE",
+                ROOTS,
+                json!({"ok":true,"messages":[
+                    {"ts":"1760000000.000001","text":content}
+                ]}),
+            ),
+            (
+                DISCORD,
+                "456",
+                MESSAGES,
+                json!([
+                    {"id":"321","author":{"id":"234"},"timestamp":"2026-01-01T00:00:00Z","content":content}
+                ]),
+            ),
+        ] {
+            let result = success(search(
+                &component,
+                capability,
+                place,
+                vec![(path, response(page.clone()))],
+            )?)?;
+            let hidden = success(search_for(
+                &component,
+                capability,
+                place,
+                "hidden",
+                vec![(path, response(page))],
+            )?)?;
+            assert_eq!(hidden["hits"], json!([]), "{capability} {folder}");
+            assert_eq!(
+                result["hits"][0]["untrusted_quote"], "blue tiles  <>  end",
+                "{capability} {folder}"
+            );
+        }
     }
     Ok(())
 }

@@ -79,7 +79,14 @@ fn file_link(url: &url::Url) -> bool {
     match url.host_str().map(|host| host.trim_end_matches('.')) {
         Some("files.slack.com" | "files.slack-gov.com") => true,
         Some("cdn.discordapp.com" | "media.discordapp.net") => {
-            url.path().to_ascii_lowercase().starts_with("/attachments/")
+            let path = url.path().to_ascii_lowercase();
+            [
+                "/attachments/",
+                "/ephemeral-attachments/",
+                "/server-products/",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
         }
         _ => false,
     }
