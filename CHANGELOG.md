@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2027-01-02
+
+- Show how to check chat after installing by digest (#43)
+- Search readable Slack and Discord messages in the current conversation (#44)
+
+## [0.16.0] - 2026-12-30
+
+- Make the README the starting point for Chat setup (#42)
+
+## [0.15.0] - 2026-12-29
+
+- Show how to grant Slack or Discord history without posting (#41)
+
+## [0.14.0] - 2026-12-29
+
+- Mark hidden content in Slack thread previews and after link removal (#40)
+
+## [0.13.0] - 2026-12-29
+
+- Read saved Slack checklist steps with --blocks (#39)
+
+## [0.12.0] - 2026-12-28
+
+- feat: show GIF descriptions and reactions in Slack history (#38)
+
+## [0.11.0] - 2026-12-28
+
+- Propagate chat integration setup errors through the shared panic checks (#37)
+
+## [0.10.0] - 2026-12-27
+
+- feat: post updates in the current Discord or WhatsApp conversation (#36)
+
+## [0.9.0] - 2026-12-26
+
+- Follow the shared workflows at main (#30)
+- Build on Dekopon 0.133.0 and import `spawn/run@0.2.0` (#32)
+- Leave the bot's own progress cards out of Slack reads (#33)
+- `chat slack members` lists the agent first and marks it, and the help says what an id in a message is (#34)
+- `chat slack threads` says when it shows only the start of a thread's first message (#35)
+- Release from main, without a pull request (#31)
+
 ## [0.8.0] - 2026-12-25
 
 ### Added
