@@ -81,31 +81,12 @@ fn remove_file_links(text: &mut String) {
     if !text.contains("/files-") {
         return;
     }
-    let delimiter = |c: char| c.is_whitespace() || "<>|\",".contains(c);
-    let mut clean = String::new();
-    for part in text.split_inclusive(delimiter) {
-        let token = part.trim_end_matches(delimiter);
-        let lower = token.to_ascii_lowercase();
-        let private = ["https://files.slack", "http://files.slack"]
-            .into_iter()
-            .filter_map(|prefix| lower.find(prefix))
-            .find(|&start| {
-                Url::parse(&token[start..]).is_ok_and(|url| {
-                    matches!(
-                        url.host_str(),
-                        Some("files.slack.com" | "files.slack-gov.com")
-                    ) && (url.path().starts_with("/files-pri/")
-                        || url.path().starts_with("/files-tmb/"))
-                })
-            });
-        if let Some(start) = private {
-            clean.push_str(&part[..start]);
-            clean.push_str(&part[token.len()..]);
-        } else {
-            clean.push_str(part);
-        }
-    }
-    *text = clean;
+    *text = super::filter_links(text, text.len(), "<>|\",", |url| {
+        matches!(
+            url.host_str(),
+            Some("files.slack.com" | "files.slack-gov.com")
+        ) && (url.path().starts_with("/files-pri/") || url.path().starts_with("/files-tmb/"))
+    });
 }
 
 #[derive(Serialize)]

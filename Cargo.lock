@@ -907,6 +907,7 @@ version = "0.8.0"
 dependencies = [
  "clap",
  "dekopon-broker",
+ "dekopon-broker-host",
  "dekopon-capability",
  "dekopon-core",
  "dekopon-http-host",
